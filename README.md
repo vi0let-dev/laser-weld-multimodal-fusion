@@ -1,5 +1,7 @@
 # 激光对接焊多源异构传感器 + 红外热成像联合融合（`DR-QGateNet`）
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vi0let-dev/laser-weld-multimodal-fusion/blob/main/scripts/colab_train.ipynb)
+
 本项目围绕 **Laser Beam Butt Welding** 公开数据集（Figshare `27877413`, 86.25 MB），严格遵循 **Clean-Room 原则**从零独立实现多模态时间对齐索引、轻量级融合网络 `DR-QGateNet`、基线模型、训练/断点续训引擎、跨模态查询推理与 ONNX 导出全链路。
 
 - 决策依据与架构细节：[docs/DECISION.md](docs/DECISION.md)
@@ -55,7 +57,11 @@ python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data/Da
 
 ## Colab T4 GPU 正式训练
 
-推送至 Git 后，在 Google Colab 中打开 `scripts/colab_train.ipynb` 并切换至 GPU（T4），或直接运行：
+点击下方按钮直接跳转至 Google Colab 打开 [`scripts/colab_train.ipynb`](scripts/colab_train.ipynb)，将运行时切换为 **GPU（T4）** 后即可一键完成挂载 Drive、拉取代码与数据集、正式训练与断点续训：
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vi0let-dev/laser-weld-multimodal-fusion/blob/main/scripts/colab_train.ipynb)
+
+也可以在终端中手动分步运行：
 
 ```bash
 # 1. 下载数据集（86.25 MB）并构建时间对齐索引缓存
