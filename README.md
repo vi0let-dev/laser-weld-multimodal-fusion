@@ -1,6 +1,7 @@
 # 激光对接焊多源异构传感器 + 红外热成像联合融合（`DR-QGateNet`）
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vi0let-dev/laser-weld-multimodal-fusion/blob/main/scripts/colab_train.ipynb)
+[![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://raw.githubusercontent.com/vi0let-dev/laser-weld-multimodal-fusion/main/scripts/kaggle_train.ipynb)
 
 本项目围绕 **Laser Beam Butt Welding** 公开数据集（Figshare `27877413`, 86.25 MB），严格遵循 **Clean-Room 原则**从零独立实现多模态时间对齐索引、轻量级融合网络 `DR-QGateNet`、基线模型、训练/断点续训引擎、跨模态查询推理与 ONNX 导出全链路。
 
@@ -31,7 +32,8 @@
 │   └── dr_qgate_net.py               # DR-QGateNet 主模型、联合损失与 ONNX 包装器
 ├── scripts/
 │   ├── prepare_data.py               # 一键拉取数据集并构建时间对齐索引缓存
-│   └── colab_train.ipynb             # Colab T4 一键挂载 Drive、拉数据、训练与续训笔记本
+│   ├── colab_train.ipynb             # Colab T4 一键挂载 Drive、拉数据、训练与续训笔记本
+│   └── kaggle_train.ipynb            # Kaggle GPU 一键拉数据、训练、续训与输出持久化笔记本
 ├── tests/
 │   ├── test_temporal_index.py        # 时间对齐索引、放射不变性与防泄漏单元测试
 │   └── test_models_and_pipeline.py   # 全模型前/反向、正交性、双光谱接口与 ONNX 测试
@@ -55,11 +57,21 @@ python3 train.py --config configs/default.yaml --synthetic --data_root outputs/s
 python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data/Dataset --checkpoint outputs/smoke_run/best.pt --mode range --weld_id 001-000 --t_start 0.5 --t_end 2.0 --export_onnx outputs/smoke_run/dr_qgate_net.onnx
 ```
 
-## Colab T4 GPU 正式训练
+## 云端 GPU 正式训练（Colab / Kaggle）
+
+### Google Colab（GPU T4）
 
 点击下方按钮直接跳转至 Google Colab 打开 [`scripts/colab_train.ipynb`](scripts/colab_train.ipynb)，将运行时切换为 **GPU（T4）** 后即可一键完成挂载 Drive、拉取代码与数据集、正式训练与断点续训：
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vi0let-dev/laser-weld-multimodal-fusion/blob/main/scripts/colab_train.ipynb)
+
+### Kaggle（GPU T4 x2 / P100）
+
+点击下方按钮直接导入 [`scripts/kaggle_train.ipynb`](scripts/kaggle_train.ipynb) 至 Kaggle Notebooks。运行前请在右侧 **Notebook Settings** 中开启 **Accelerator: GPU T4 x2 / GPU P100** 与 **Internet: On**；代码与解压数据会放在 `/tmp/weld_fusion/repo`（避免污染输出目录），所有模型权重、指标与 ONNX 产物统一保存在 `/kaggle/working/runs` 供 Version Output 持久化，并支持从上一版本挂载至 `/kaggle/input` 的 `last.pt` 自动断点续训：
+
+[![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://raw.githubusercontent.com/vi0let-dev/laser-weld-multimodal-fusion/main/scripts/kaggle_train.ipynb)
+
+### 手动命令行分步运行
 
 也可以在终端中手动分步运行：
 
