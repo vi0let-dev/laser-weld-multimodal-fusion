@@ -1,0 +1,42 @@
+# Datasets & generated artifacts
+data/raw/
+data/processed/
+outputs/
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.onnx.data
+*.zip
+*.tar.gz
+
+# Python caches & testing
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.ipynb_checkpoints/
+
+# Secrets & keys
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+
+# Remote VM home dotfiles (if initializing git in home root)
+/.*
+!/.gitignore
+.android/
+.bash*
+.cache/
+.config/
+.gemini/
+.gradle/
+.local/
+.profile
+.ssh/

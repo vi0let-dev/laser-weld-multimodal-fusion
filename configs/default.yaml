@@ -1,0 +1,77 @@
+# Unified configuration for Laser Beam Butt Welding Multimodal Fusion (DR-QGateNet)
+# All paths are relative to the repository root; zero hardcoded absolute paths.
+
+seed: 42
+device: auto  # auto | cuda | cpu
+output_dir: outputs
+
+data:
+  download_url: "https://ndownloader.figshare.com/files/50684688"
+  expected_bytes: 90442191
+  zip_path: data/raw/Dataset.zip
+  extract_dir: data/raw
+  data_root: data/raw/Dataset
+  index_cache_path: data/processed/temporal_index.json
+  sensor_fs: 1000.0
+  window_samples: 512
+  lag_offset_s: 0.0
+  max_frame_dt_s: 0.25
+  include_beginning: false
+  split_ratios: [0.70, 0.15, 0.15]
+  num_workers: 0
+  # Physically faithful augmentations (NO color jitter on LWIR thermal frames)
+  sensor_aug_noise_std: 0.02
+  sensor_aug_scale_range: [0.95, 1.05]
+  image_aug_noise_std: 0.03
+  image_aug_max_shift: 2
+  # Optional stress-test overrides (evaluated on val/test)
+  drop_image_prob: 0.0
+  sensor_noise_std: 0.0
+
+model:
+  name: dr_qgate_net  # sensor_only | image_only | concat_fusion | dr_qgate_net
+  num_classes: 2
+  sensor_channels: 3
+  image_channels: 1
+  image_size: 32
+  aux_image_channels: 3
+  use_dual_spectrum: false
+  embed_dim: 128
+  num_heads: 4
+  num_bottlenecks: 4
+  ffn_expansion: 2
+  dropout: 0.15
+  drop_path: 0.10
+  # Progressive ablation switches for DR-QGateNet
+  use_dual_scale: true
+  use_orthogonal: true
+  use_bottleneck_ca: true
+  use_uq_gate: true
+  use_ema_debias: true
+  use_aux_loss: true
+  ema_momentum: 0.95
+  gate_tau: 1.0
+  gate_gamma: 0.5
+  unc_noise_std_range: [0.05, 0.50]
+
+train:
+  epochs: 30
+  batch_size: 32
+  lr: 1.0e-3
+  weight_decay: 2.0e-2
+  warmup_epochs: 3
+  min_lr: 1.0e-5
+  grad_clip_norm: 1.0
+  label_smoothing: 0.05
+  amp: true  # enabled automatically only on CUDA
+  modality_dropout_prob: 0.20
+  aux_loss_weight: 0.30
+  unc_loss_weight: 0.15
+  save_every_epoch: true
+  log_interval: 10
+  # Class mapping (matches Preprocessed/LWIR/Labels/*.csv)
+  label_names: ["sound", "unsound"]
+
+onnx:
+  opset_version: 17
+  tolerance: 1.0e-4

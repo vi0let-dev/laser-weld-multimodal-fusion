@@ -1,0 +1,229 @@
+"""Training CLI entry point for Laser Beam Butt Welding multimodal fusion.
+
+Supports ``--fast_dev_run`` (CPU smoke testing), ``--resume`` checkpoint
+continuation, ``--synthetic`` isomorphic mini-dataset generation, and ablation
+override flags.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+import yaml
+from torch.utils.data import DataLoader
+
+from data.dataset import (
+    LaserWeldMultimodalDataset,
+    SensorStandardizer,
+    generate_synthetic_weld_dataset,
+    split_welds_stratified,
+)
+from data.temporal_index import TemporalCrossModalIndex
+from engine.trainer import Trainer, resolve_device, seed_everything
+from models import build_model, count_parameters
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train DR-QGateNet or baselines.")
+    parser.add_argument("--config", type=str, default="configs/default.yaml")
+    parser.add_argument("--data_root", type=str, default=None)
+    parser.add_argument("--index_cache", type=str, default=None)
+    parser.add_argument("--output_dir", type=str, default=None)
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        choices=["sensor_only", "image_only", "concat_fusion", "dr_qgate_net"],
+    )
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--device", type=str, default=None, choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument(
+        "--fast_dev_run",
+        action="store_true",
+        help="Run at most 2 batches per epoch for rapid CPU smoke verification.",
+    )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Generate an isomorphic miniature synthetic dataset if data_root is absent.",
+    )
+    # Stress-test overrides (applied on val/test sets)
+    parser.add_argument("--drop_image_prob", type=float, default=None)
+    parser.add_argument("--sensor_noise_std", type=float, default=None)
+    # Ablation switches
+    parser.add_argument("--no_dual_scale", action="store_true")
+    parser.add_argument("--no_orthogonal", action="store_true")
+    parser.add_argument("--no_bottleneck_ca", action="store_true")
+    parser.add_argument("--no_uq_gate", action="store_true")
+    parser.add_argument("--no_ema_debias", action="store_true")
+    parser.add_argument("--no_aux_loss", action="store_true")
+    return parser.parse_args()
+
+
+def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str, Any]:
+    if args.data_root is not None:
+        cfg["data"]["data_root"] = args.data_root
+    if args.index_cache is not None:
+        cfg["data"]["index_cache_path"] = args.index_cache
+    if args.output_dir is not None:
+        cfg["output_dir"] = args.output_dir
+    if args.model is not None:
+        cfg["model"]["name"] = args.model
+    if args.epochs is not None:
+        cfg["train"]["epochs"] = args.epochs
+    elif args.fast_dev_run and args.resume is None:
+        cfg["train"]["epochs"] = 1
+    if args.batch_size is not None:
+        cfg["train"]["batch_size"] = args.batch_size
+    if args.lr is not None:
+        cfg["train"]["lr"] = args.lr
+    if args.device is not None:
+        cfg["device"] = args.device
+    if args.seed is not None:
+        cfg["seed"] = args.seed
+    if args.drop_image_prob is not None:
+        cfg["data"]["drop_image_prob"] = args.drop_image_prob
+    if args.sensor_noise_std is not None:
+        cfg["data"]["sensor_noise_std"] = args.sensor_noise_std
+
+    if args.no_dual_scale:
+        cfg["model"]["use_dual_scale"] = False
+    if args.no_orthogonal:
+        cfg["model"]["use_orthogonal"] = False
+    if args.no_bottleneck_ca:
+        cfg["model"]["use_bottleneck_ca"] = False
+    if args.no_uq_gate:
+        cfg["model"]["use_uq_gate"] = False
+    if args.no_ema_debias:
+        cfg["model"]["use_ema_debias"] = False
+    if args.no_aux_loss:
+        cfg["model"]["use_aux_loss"] = False
+    return cfg
+
+
+def main() -> None:
+    args = parse_args()
+    with open(args.config, "r", encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+    cfg = _apply_overrides(cfg, args)
+
+    seed = int(cfg.get("seed", 42))
+    seed_everything(seed)
+    device = resolve_device(cfg.get("device", "auto"))
+
+    dcfg = cfg["data"]
+    data_root = Path(dcfg["data_root"])
+    if args.synthetic and not (data_root / "Raw").exists():
+        print(f"[train] Generating synthetic dataset at: {data_root}")
+        generate_synthetic_weld_dataset(
+            data_root, num_welds_per_config=4, include_missing_lwir=True, seed=seed
+        )
+
+    index_cache = Path(dcfg["index_cache_path"])
+    if args.index_cache is not None and index_cache.exists():
+        index = TemporalCrossModalIndex.load_json(index_cache, dataset_root=data_root)
+    else:
+        index = TemporalCrossModalIndex.from_dataset_root(
+            dataset_root=data_root,
+            window_samples=int(dcfg["window_samples"]),
+            sensor_fs=float(dcfg["sensor_fs"]),
+            lag_offset_s=float(dcfg["lag_offset_s"]),
+            include_beginning=bool(dcfg.get("include_beginning", False)),
+        )
+
+    splits = split_welds_stratified(
+        index,
+        split_ratios=tuple(dcfg.get("split_ratios", (0.70, 0.15, 0.15))),
+        seed=seed,
+    )
+    print(f"[data] Index summary: {index.summary()}")
+    print(f"[data] Stratified weld splits: {splits}")
+
+    standardizer = SensorStandardizer.fit(index, splits["train"])
+    scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
+    train_ds = LaserWeldMultimodalDataset(
+        index=index,
+        weld_ids=splits["train"],
+        standardizer=standardizer,
+        is_train=True,
+        sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
+        sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
+        image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
+        image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
+        seed=seed,
+    )
+    val_ds = LaserWeldMultimodalDataset(
+        index=index,
+        weld_ids=splits["val"],
+        standardizer=standardizer,
+        is_train=False,
+        drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
+        sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+        seed=seed + 1,
+    )
+    test_ds = LaserWeldMultimodalDataset(
+        index=index,
+        weld_ids=splits["test"],
+        standardizer=standardizer,
+        is_train=False,
+        drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
+        sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+        seed=seed + 2,
+    )
+
+    batch_size = int(cfg["train"]["batch_size"])
+    num_workers = int(dcfg.get("num_workers", 0))
+    train_loader = DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, drop_last=False
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+    )
+    test_loader = DataLoader(
+        test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+    )
+
+    model = build_model(cfg)
+    params = count_parameters(model)
+    print(
+        f"[model] name={cfg['model']['name']} | device={device} | "
+        f"params_total={params['total']:,} | trainable={params['trainable']:,}"
+    )
+
+    output_dir = Path(cfg["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "resolved_config.yaml").open("w", encoding="utf-8") as fh:
+        yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
+    with (output_dir / "splits.json").open("w", encoding="utf-8") as fh:
+        json.dump(splits, fh, indent=2)
+
+    trainer = Trainer(
+        model=model,
+        cfg=cfg,
+        device=device,
+        output_dir=output_dir,
+        standardizer=standardizer,
+    )
+    if args.resume:
+        trainer.load_checkpoint(args.resume)
+
+    target_epochs = int(cfg["train"]["epochs"])
+    summary = trainer.fit(
+        train_loader=train_loader,
+        val_loader=val_loader,
+        test_loader=test_loader if len(test_ds) > 0 else None,
+        fast_dev_run=args.fast_dev_run,
+        target_epochs=target_epochs,
+    )
+    print(f"[done] Summary: {json.dumps(summary, ensure_ascii=False)}")
+
+
+if __name__ == "__main__":
+    main()

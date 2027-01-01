@@ -1,0 +1,77 @@
+# 激光对接焊多源异构传感器 + 红外热成像联合融合（`DR-QGateNet`）
+
+本项目围绕 **Laser Beam Butt Welding** 公开数据集（Figshare `27877413`, 86.25 MB），严格遵循 **Clean-Room 原则**从零独立实现多模态时间对齐索引、轻量级融合网络 `DR-QGateNet`、基线模型、训练/断点续训引擎、跨模态查询推理与 ONNX 导出全链路。
+
+- 决策依据与架构细节：[docs/DECISION.md](docs/DECISION.md)
+- 文献调研与三套方案比较：[docs/paper_and_architecture_plan.md](docs/paper_and_architecture_plan.md)
+
+## 目录结构
+
+```text
+.
+├── configs/default.yaml              # 全相对路径与超参数统一配置（device: auto）
+├── data/
+│   ├── download.py                   # Figshare 直链下载、体积校验与解压
+│   ├── temporal_index.py             # 核心：时间窗对齐索引与跨模态查询接口
+│   └── dataset.py                    # 焊缝分组划分、标准化器、PyTorch Dataset 与合成数据生成器
+├── docs/
+│   ├── DECISION.md                   # 最终锁定方案、数据避坑与消融设计
+│   └── paper_and_architecture_plan.md
+├── engine/
+│   ├── metrics.py                    # 分类指标（Acc / Macro-F1 / AUROC / ECE / 混淆矩阵）
+│   ├── trainer.py                    # AMP / Warmup-Cosine / Modality Dropout / EMA / 断点续训
+│   └── onnx_export.py                # ONNX Opset-17 静态图导出与 ORT 数值一致性校验
+├── models/
+│   ├── sensor_encoder.py             # 双尺度现代纯卷积时序编码器（ModernConv1D）
+│   ├── visual_encoder.py             # 可插拔双光谱视觉编码器（单光 IR / 预留 RGB+IR）
+│   ├── fusion.py                     # DLB-CA 正交瓶颈交互 + UQ-Gate EMA 去偏质量门控
+│   ├── baselines.py                  # 单模态与简单拼接基线
+│   └── dr_qgate_net.py               # DR-QGateNet 主模型、联合损失与 ONNX 包装器
+├── scripts/
+│   ├── prepare_data.py               # 一键拉取数据集并构建时间对齐索引缓存
+│   └── colab_train.ipynb             # Colab T4 一键挂载 Drive、拉数据、训练与续训笔记本
+├── tests/
+│   ├── test_temporal_index.py        # 时间对齐索引、放射不变性与防泄漏单元测试
+│   └── test_models_and_pipeline.py   # 全模型前/反向、正交性、双光谱接口与 ONNX 测试
+├── train.py                          # 训练入口（支持 --fast_dev_run 与 --resume）
+└── infer.py                          # 推理入口（支持按时间范围 / 单时刻查询与 ONNX 导出）
+```
+
+## 快速开始（本地无 GPU 冒烟测试）
+
+```bash
+# 1. 安装依赖（本地无卡环境可先装 CPU 版 torch）
+pip install -r requirements.txt
+
+# 2. 运行单元测试
+pytest -v tests/
+
+# 3. 使用与真实数据集同构的迷你合成数据执行全链路 CPU 冒烟测试
+python3 train.py --config configs/default.yaml --synthetic --data_root outputs/smoke_data/Dataset --output_dir outputs/smoke_run --fast_dev_run
+
+# 4. 按时间范围查询推理并导出 ONNX + ORT 校验
+python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data/Dataset --checkpoint outputs/smoke_run/best.pt --mode range --weld_id 001-000 --t_start 0.5 --t_end 2.0 --export_onnx outputs/smoke_run/dr_qgate_net.onnx
+```
+
+## Colab T4 GPU 正式训练
+
+推送至 Git 后，在 Google Colab 中打开 `scripts/colab_train.ipynb` 并切换至 GPU（T4），或直接运行：
+
+```bash
+# 1. 下载数据集（86.25 MB）并构建时间对齐索引缓存
+python3 scripts/prepare_data.py --config configs/default.yaml
+
+# 2. 启动 DR-QGateNet 正式训练（checkpoint 与指标自动落盘至指定输出目录）
+python3 train.py --config configs/default.yaml --model dr_qgate_net --output_dir /content/drive/MyDrive/weld_fusion_runs/dr_qgate_net
+
+# 3. 中断后断点续训
+python3 train.py --config configs/default.yaml --model dr_qgate_net --output_dir /content/drive/MyDrive/weld_fusion_runs/dr_qgate_net --resume /content/drive/MyDrive/weld_fusion_runs/dr_qgate_net/last.pt
+
+# 4. 消融基线对照
+python3 train.py --config configs/default.yaml --model sensor_only --output_dir /content/drive/MyDrive/weld_fusion_runs/sensor_only
+python3 train.py --config configs/default.yaml --model image_only --output_dir /content/drive/MyDrive/weld_fusion_runs/image_only
+python3 train.py --config configs/default.yaml --model concat_fusion --output_dir /content/drive/MyDrive/weld_fusion_runs/concat_fusion
+
+# 5. 导出 ONNX 并执行测试时间窗查询
+python3 infer.py --config configs/default.yaml --checkpoint /content/drive/MyDrive/weld_fusion_runs/dr_qgate_net/best.pt --mode range --weld_id 001-000 --t_start 2.0 --t_end 5.0 --export_onnx /content/drive/MyDrive/weld_fusion_runs/dr_qgate_net/dr_qgate_net.onnx
+```
