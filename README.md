@@ -32,8 +32,10 @@
 │   └── dr_qgate_net.py               # DR-QGateNet 主模型、联合损失与 ONNX 包装器
 ├── scripts/
 │   ├── prepare_data.py               # 一键拉取数据集并构建时间对齐索引缓存
-│   ├── colab_train.ipynb             # Colab T4 一键挂载 Drive、拉数据、训练与续训笔记本
-│   └── kaggle_train.ipynb            # Kaggle GPU 一键拉数据、训练、续训与输出持久化笔记本
+│   ├── visualize_runs.py             # 训练/推理结果可视化分析图表与对比汇总表生成器
+│   ├── package_artifacts.py          # 将有用权重、日志、指标与图表打包为下载压缩包
+│   ├── colab_train.ipynb             # Colab T4 一键挂载 Drive、拉数据、训练、可视化与打包笔记本
+│   └── kaggle_train.ipynb            # Kaggle GPU 一键拉数据、训练、可视化、打包与输出持久化笔记本
 ├── tests/
 │   ├── test_temporal_index.py        # 时间对齐索引、放射不变性与防泄漏单元测试
 │   └── test_models_and_pipeline.py   # 全模型前/反向、正交性、双光谱接口与 ONNX 测试
@@ -59,7 +61,9 @@ python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data/Da
 
 ## 云端 GPU 正式训练（Colab / Kaggle）
 
-> **运行时长说明**：默认已开启传感器与 LWIR 热图全量内存缓存（总计 < 90 MB RAM），且两份笔记本第 6 格默认设置 `RUN_ABLATIONS = False`，一键 **Run All** 会快速完成主模型 `DR-QGateNet` 训练 + 推理 + ONNX 导出（T4 上约 **2–4 分钟**）；如需补跑全部 6 组基线与消融对照（共约 **10–15 分钟**），将第 6 格改为 `RUN_ABLATIONS = True` 即可。
+> **运行时长说明**：默认已开启传感器与 LWIR 热图全量内存缓存（总计 < 90 MB RAM），且两份笔记本第 6 格默认设置 `RUN_ABLATIONS = False`，一键 **Run All** 会快速完成主模型 `DR-QGateNet` 训练 + 推理 + ONNX 导出 + 可视化 + 打包（T4 上约 **2–4 分钟**）；如需补跑全部 6 组基线与消融对照（共约 **10–15 分钟**），将第 6 格改为 `RUN_ABLATIONS = True` 即可。
+>
+> **日志、可视化与打包下载**：训练过程会自动将终端输出追加保存至各实验目录下的 `train.log`，数据准备、推理、可视化与打包日志保存在 `runs/logs/`；训练完成后自动运行 `scripts/visualize_runs.py` 在 Notebook 中直接展示训练曲线、混淆矩阵、推理时序图与汇总表（`runs/plots/runs_summary.md`），并通过 `scripts/package_artifacts.py` 将有用产物（默认含 `best.pt`、ONNX、指标、日志、图表与配置，不含体积较大的 `last.pt`）打包为 `weld_fusion_artifacts.zip` 供下载到本地。
 
 ### Google Colab（GPU T4）
 

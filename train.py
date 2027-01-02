@@ -8,9 +8,12 @@ override flags.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime
 import json
+import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Iterator, TextIO
 
 import yaml
 from torch.utils.data import DataLoader
@@ -108,6 +111,49 @@ def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str,
     return cfg
 
 
+class _TeeStream:
+    """Write console output simultaneously to the original stream and a log file."""
+
+    def __init__(self, stream: TextIO, log_fh: TextIO) -> None:
+        self._stream = stream
+        self._log_fh = log_fh
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._stream, "encoding", "utf-8")
+
+    def write(self, data: str) -> int:
+        res = self._stream.write(data)
+        self._log_fh.write(data)
+        if "\n" in data:
+            self._log_fh.flush()
+        return res
+
+    def flush(self) -> None:
+        self._stream.flush()
+        self._log_fh.flush()
+
+    def isatty(self) -> bool:
+        return bool(getattr(self._stream, "isatty", lambda: False)())
+
+
+@contextlib.contextmanager
+def _tee_output_to_file(log_path: Path) -> Iterator[None]:
+    """Append stdout and stderr to ``log_path`` while preserving live console output."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    with log_path.open("a", encoding="utf-8", buffering=1) as log_fh:
+        sys.stdout = _TeeStream(orig_out, log_fh)  # type: ignore[assignment]
+        sys.stderr = _TeeStream(orig_err, log_fh)  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            sys.stdout = orig_out
+            sys.stderr = orig_err
+
+
 def main() -> None:
     args = parse_args()
     with open(args.config, "r", encoding="utf-8") as fh:
@@ -118,133 +164,144 @@ def main() -> None:
     seed_everything(seed)
     device = resolve_device(cfg.get("device", "auto"))
 
-    dcfg = cfg["data"]
-    data_root = Path(dcfg["data_root"])
-    if args.synthetic and not (data_root / "Raw").exists():
-        print(f"[train] Generating synthetic dataset at: {data_root}")
-        generate_synthetic_weld_dataset(
-            data_root, num_welds_per_config=4, include_missing_lwir=True, seed=seed
-        )
-
-    index_cache = Path(dcfg["index_cache_path"])
-    max_cached_welds = dcfg.get("max_cached_welds", None)
-    cache_images = bool(dcfg.get("cache_images", True))
-    if args.index_cache is not None and index_cache.exists():
-        index = TemporalCrossModalIndex.load_json(
-            index_cache, dataset_root=data_root, max_cached_welds=max_cached_welds
-        )
-    else:
-        index = TemporalCrossModalIndex.from_dataset_root(
-            dataset_root=data_root,
-            window_samples=int(dcfg["window_samples"]),
-            sensor_fs=float(dcfg["sensor_fs"]),
-            lag_offset_s=float(dcfg["lag_offset_s"]),
-            include_beginning=bool(dcfg.get("include_beginning", False)),
-            max_cached_welds=max_cached_welds,
-        )
-
-    splits = split_welds_stratified(
-        index,
-        split_ratios=tuple(dcfg.get("split_ratios", (0.70, 0.15, 0.15))),
-        seed=seed,
-    )
-    print(f"[data] Index summary: {index.summary()}")
-    print(f"[data] Stratified weld splits: {splits}")
-
-    standardizer = SensorStandardizer.fit(index, splits["train"])
-    scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
-    train_ds = LaserWeldMultimodalDataset(
-        index=index,
-        weld_ids=splits["train"],
-        standardizer=standardizer,
-        is_train=True,
-        sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
-        sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
-        image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
-        image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
-        cache_images=cache_images,
-        seed=seed,
-    )
-    val_ds = LaserWeldMultimodalDataset(
-        index=index,
-        weld_ids=splits["val"],
-        standardizer=standardizer,
-        is_train=False,
-        drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
-        sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
-        cache_images=cache_images,
-        seed=seed + 1,
-    )
-    test_ds = LaserWeldMultimodalDataset(
-        index=index,
-        weld_ids=splits["test"],
-        standardizer=standardizer,
-        is_train=False,
-        drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
-        sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
-        cache_images=cache_images,
-        seed=seed + 2,
-    )
-
-    batch_size = int(cfg["train"]["batch_size"])
-    num_workers = int(dcfg.get("num_workers", 0))
-    pin_memory = device.type == "cuda"
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=False,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    test_loader = DataLoader(
-        test_ds,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-
-    model = build_model(cfg)
-    params = count_parameters(model)
-    print(
-        f"[model] name={cfg['model']['name']} | device={device} | "
-        f"params_total={params['total']:,} | trainable={params['trainable']:,}"
-    )
-
     output_dir = Path(cfg["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
-    with (output_dir / "resolved_config.yaml").open("w", encoding="utf-8") as fh:
-        yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
-    with (output_dir / "splits.json").open("w", encoding="utf-8") as fh:
-        json.dump(splits, fh, indent=2)
 
-    trainer = Trainer(
-        model=model,
-        cfg=cfg,
-        device=device,
-        output_dir=output_dir,
-        standardizer=standardizer,
-    )
-    if args.resume:
-        trainer.load_checkpoint(args.resume)
+    with _tee_output_to_file(output_dir / "train.log"):
+        now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        print("=" * 72)
+        print(
+            f"[session] started_utc={now_utc} | model={cfg['model']['name']} | "
+            f"device={device} | resume={args.resume}"
+        )
+        print(f"[session] argv={' '.join(sys.argv)}")
+        print("=" * 72)
 
-    target_epochs = int(cfg["train"]["epochs"])
-    summary = trainer.fit(
-        train_loader=train_loader,
-        val_loader=val_loader,
-        test_loader=test_loader if len(test_ds) > 0 else None,
-        fast_dev_run=args.fast_dev_run,
-        target_epochs=target_epochs,
-    )
-    print(f"[done] Summary: {json.dumps(summary, ensure_ascii=False)}")
+        dcfg = cfg["data"]
+        data_root = Path(dcfg["data_root"])
+        if args.synthetic and not (data_root / "Raw").exists():
+            print(f"[train] Generating synthetic dataset at: {data_root}")
+            generate_synthetic_weld_dataset(
+                data_root, num_welds_per_config=4, include_missing_lwir=True, seed=seed
+            )
+
+        index_cache = Path(dcfg["index_cache_path"])
+        max_cached_welds = dcfg.get("max_cached_welds", None)
+        cache_images = bool(dcfg.get("cache_images", True))
+        if args.index_cache is not None and index_cache.exists():
+            index = TemporalCrossModalIndex.load_json(
+                index_cache, dataset_root=data_root, max_cached_welds=max_cached_welds
+            )
+        else:
+            index = TemporalCrossModalIndex.from_dataset_root(
+                dataset_root=data_root,
+                window_samples=int(dcfg["window_samples"]),
+                sensor_fs=float(dcfg["sensor_fs"]),
+                lag_offset_s=float(dcfg["lag_offset_s"]),
+                include_beginning=bool(dcfg.get("include_beginning", False)),
+                max_cached_welds=max_cached_welds,
+            )
+
+        splits = split_welds_stratified(
+            index,
+            split_ratios=tuple(dcfg.get("split_ratios", (0.70, 0.15, 0.15))),
+            seed=seed,
+        )
+        print(f"[data] Index summary: {index.summary()}")
+        print(f"[data] Stratified weld splits: {splits}")
+
+        standardizer = SensorStandardizer.fit(index, splits["train"])
+        scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
+        train_ds = LaserWeldMultimodalDataset(
+            index=index,
+            weld_ids=splits["train"],
+            standardizer=standardizer,
+            is_train=True,
+            sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
+            sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
+            image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
+            image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
+            cache_images=cache_images,
+            seed=seed,
+        )
+        val_ds = LaserWeldMultimodalDataset(
+            index=index,
+            weld_ids=splits["val"],
+            standardizer=standardizer,
+            is_train=False,
+            drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
+            sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+            cache_images=cache_images,
+            seed=seed + 1,
+        )
+        test_ds = LaserWeldMultimodalDataset(
+            index=index,
+            weld_ids=splits["test"],
+            standardizer=standardizer,
+            is_train=False,
+            drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
+            sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+            cache_images=cache_images,
+            seed=seed + 2,
+        )
+
+        batch_size = int(cfg["train"]["batch_size"])
+        num_workers = int(dcfg.get("num_workers", 0))
+        pin_memory = device.type == "cuda"
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=False,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        test_loader = DataLoader(
+            test_ds,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+
+        model = build_model(cfg)
+        params = count_parameters(model)
+        print(
+            f"[model] name={cfg['model']['name']} | device={device} | "
+            f"params_total={params['total']:,} | trainable={params['trainable']:,}"
+        )
+
+        with (output_dir / "resolved_config.yaml").open("w", encoding="utf-8") as fh:
+            yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
+        with (output_dir / "splits.json").open("w", encoding="utf-8") as fh:
+            json.dump(splits, fh, indent=2)
+
+        trainer = Trainer(
+            model=model,
+            cfg=cfg,
+            device=device,
+            output_dir=output_dir,
+            standardizer=standardizer,
+        )
+        if args.resume:
+            trainer.load_checkpoint(args.resume)
+
+        target_epochs = int(cfg["train"]["epochs"])
+        summary = trainer.fit(
+            train_loader=train_loader,
+            val_loader=val_loader,
+            test_loader=test_loader if len(test_ds) > 0 else None,
+            fast_dev_run=args.fast_dev_run,
+            target_epochs=target_epochs,
+        )
+        print(f"[done] Summary: {json.dumps(summary, ensure_ascii=False)}")
 
 
 if __name__ == "__main__":
