@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import math
@@ -89,8 +90,33 @@ def _apply_modality_dropout(
     return sensor, image, mask
 
 
+class ModelEMA:
+    """Exponential Moving Average copy of model weights for smoother evaluation."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995) -> None:
+        self.ema = copy.deepcopy(model).eval()
+        self.decay = float(decay)
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(self.decay).add_(msd[k].detach(), alpha=1.0 - self.decay)
+            else:
+                v.copy_(msd[k])
+
+    def state_dict(self) -> Dict[str, Any]:
+        return self.ema.state_dict()
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        self.ema.load_state_dict(state_dict)
+
+
 class Trainer:
-    """Self-contained Trainer supporting AMP, Modality Dropout, EMA debias, and resume."""
+    """Self-contained Trainer supporting Modality Dropout, ModelEMA, grad accum, and resume."""
 
     def __init__(
         self,
@@ -119,6 +145,9 @@ class Trainer:
         self.warmup_epochs = int(tcfg.get("warmup_epochs", 3))
         self.grad_clip_norm = float(tcfg.get("grad_clip_norm", 1.0))
         self.log_interval = int(tcfg.get("log_interval", 10))
+        self.grad_accum_steps = max(1, int(tcfg.get("grad_accum_steps", 1)))
+        self.use_model_ema = bool(tcfg.get("use_model_ema", True))
+        self.model_ema_decay = float(tcfg.get("model_ema_decay", 0.995))
         self.modality_dropout_prob = (
             float(tcfg.get("modality_dropout_prob", 0.2))
             if self.model_name == "dr_qgate_net"
@@ -126,8 +155,12 @@ class Trainer:
         )
 
         # Enable CUDA AMP automatically only when running on CUDA
-        self.use_amp = bool(tcfg.get("amp", True)) and self.device.type == "cuda"
+        self.use_amp = bool(tcfg.get("amp", False)) and self.device.type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+
+        self.ema: Optional[ModelEMA] = (
+            ModelEMA(self.model, decay=self.model_ema_decay) if self.use_model_ema else None
+        )
 
         self.criterion = MultimodalLoss(
             label_smoothing=float(tcfg.get("label_smoothing", 0.05)),
@@ -154,11 +187,19 @@ class Trainer:
         self.best_metric = -1.0
         self.history: List[Dict[str, Any]] = []
 
-    def _checkpoint_payload(self, epoch: int) -> Dict[str, Any]:
-        return {
+    def _checkpoint_payload(
+        self,
+        epoch: int,
+        model_state_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
             "epoch": int(epoch),
             "model_name": self.model_name,
-            "model_state_dict": self.model.state_dict(),
+            "model_state_dict": (
+                model_state_override
+                if model_state_override is not None
+                else self.model.state_dict()
+            ),
             "optimizer_state_dict": self.optimizer.state_dict(),
             "scheduler_state_dict": self.scheduler.state_dict(),
             "scaler_state_dict": self.scaler.state_dict(),
@@ -168,15 +209,30 @@ class Trainer:
             "label_names": self.label_names,
             "history": self.history,
         }
+        if self.ema is not None:
+            payload["ema_state_dict"] = self.ema.state_dict()
+        return payload
 
-    def save_checkpoint(self, filename: str, epoch: int) -> Path:
+    def save_checkpoint(
+        self,
+        filename: str,
+        epoch: int,
+        model_state_override: Optional[Dict[str, Any]] = None,
+    ) -> Path:
         path = self.output_dir / filename
-        torch.save(self._checkpoint_payload(epoch), path)
+        torch.save(
+            self._checkpoint_payload(epoch, model_state_override=model_state_override), path
+        )
         return path
 
     def load_checkpoint(self, ckpt_path: str | Path) -> None:
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model_state_dict"])
+        if self.ema is not None:
+            if "ema_state_dict" in ckpt:
+                self.ema.load_state_dict(ckpt["ema_state_dict"])
+            else:
+                self.ema.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
@@ -231,6 +287,9 @@ class Trainer:
         all_true: List[np.ndarray] = []
         all_prob: List[np.ndarray] = []
 
+        total_batches = len(loader) if max_batches is None else min(len(loader), max_batches)
+        self.optimizer.zero_grad(set_to_none=True)
+
         for step, batch in enumerate(loader):
             if max_batches is not None and step >= max_batches:
                 break
@@ -243,23 +302,37 @@ class Trainer:
                 sensor, image, mask, self.modality_dropout_prob
             )
 
-            self.optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
                 outputs = self.model(sensor=sensor, image=image, modality_mask=mask)
                 loss, loss_stats = self.criterion(self.model, outputs, targets, mask)
+                loss_scaled = loss / float(self.grad_accum_steps)
 
             if self.use_amp:
-                self.scaler.scale(loss).backward()
-                self.scaler.unscale_(self.optimizer)
-                if self.grad_clip_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
+                self.scaler.scale(loss_scaled).backward()
             else:
-                loss.backward()
-                if self.grad_clip_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
-                self.optimizer.step()
+                loss_scaled.backward()
+
+            should_step = ((step + 1) % self.grad_accum_steps == 0) or (
+                step + 1 == total_batches
+            )
+            if should_step:
+                if self.use_amp:
+                    self.scaler.unscale_(self.optimizer)
+                    if self.grad_clip_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(), self.grad_clip_norm
+                        )
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    if self.grad_clip_norm > 0:
+                        torch.nn.utils.clip_grad_norm_(
+                            self.model.parameters(), self.grad_clip_norm
+                        )
+                    self.optimizer.step()
+                self.optimizer.zero_grad(set_to_none=True)
+                if self.ema is not None:
+                    self.ema.update(self.model)
 
             # Update EMA dependency prior buffer during training (frozen at eval/ONNX)
             if isinstance(self.model, DRQGateNet):
@@ -292,8 +365,10 @@ class Trainer:
         self,
         loader: DataLoader,
         max_batches: Optional[int] = None,
+        eval_model: Optional[nn.Module] = None,
     ) -> Dict[str, object]:
-        self.model.eval()
+        net = self.model if eval_model is None else eval_model
+        net.eval()
         total_loss = 0.0
         n_steps = 0
         all_true: List[np.ndarray] = []
@@ -309,8 +384,8 @@ class Trainer:
             targets = batch["label"].to(self.device)
 
             with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
-                outputs = self.model(sensor=sensor, image=image, modality_mask=mask)
-                _, loss_stats = self.criterion(self.model, outputs, targets, mask)
+                outputs = net(sensor=sensor, image=image, modality_mask=mask)
+                _, loss_stats = self.criterion(net, outputs, targets, mask)
 
             total_loss += float(loss_stats["loss_total"])
             n_steps += 1
@@ -347,7 +422,8 @@ class Trainer:
         for epoch in range(self.start_epoch, total_epochs):
             cur_lr = float(self.optimizer.param_groups[0]["lr"])
             tr = self.train_one_epoch(train_loader, epoch=epoch, max_batches=max_batches)
-            va = self.evaluate(val_loader, max_batches=max_batches)
+            eval_net = self.ema.ema if self.ema is not None else self.model
+            va = self.evaluate(val_loader, max_batches=max_batches, eval_model=eval_net)
             self.scheduler.step()
 
             val_f1 = float(va["macro_f1"])
@@ -372,7 +448,9 @@ class Trainer:
                 self.best_metric = val_f1
             self.save_checkpoint("last.pt", epoch)
             if is_best:
-                self.save_checkpoint("best.pt", epoch)
+                self.save_checkpoint(
+                    "best.pt", epoch, model_state_override=eval_net.state_dict()
+                )
 
             mw_str = ""
             if "mean_modality_weights" in va:

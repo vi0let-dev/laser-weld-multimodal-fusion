@@ -33,6 +33,9 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
             image_channels=int(mcfg.get("image_channels", 1)),
             aux_image_channels=int(mcfg.get("aux_image_channels", 3)),
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
+            visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
+            pretrained_visual=bool(mcfg.get("pretrained_visual", False)),
+            visual_grid_size=int(mcfg.get("visual_grid_size", 8)),
             **common_kwargs,
         )
     if name == "dr_qgate_net":
@@ -41,6 +44,9 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
             image_channels=int(mcfg.get("image_channels", 1)),
             aux_image_channels=int(mcfg.get("aux_image_channels", 3)),
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
+            visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
+            pretrained_visual=bool(mcfg.get("pretrained_visual", False)),
+            visual_grid_size=int(mcfg.get("visual_grid_size", 8)),
             num_heads=int(mcfg.get("num_heads", 4)),
             num_bottlenecks=int(mcfg.get("num_bottlenecks", 4)),
             use_dual_scale=bool(mcfg.get("use_dual_scale", True)),

@@ -45,6 +45,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--image_size", type=int, default=None)
+    parser.add_argument(
+        "--visual_backbone",
+        type=str,
+        default=None,
+        choices=["custom_hr", "custom_32", "mobilenetv3_large", "convnext_atto"],
+    )
+    parser.add_argument("--pretrained_visual", action="store_true")
     parser.add_argument("--device", type=str, default=None, choices=["auto", "cuda", "cpu"])
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--resume", type=str, default=None)
@@ -81,6 +89,13 @@ def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str,
         cfg["train"]["batch_size"] = args.batch_size
     if args.lr is not None:
         cfg["train"]["lr"] = args.lr
+    if args.image_size is not None:
+        cfg["data"]["image_size"] = int(args.image_size)
+        cfg["model"]["image_size"] = int(args.image_size)
+    if args.visual_backbone is not None:
+        cfg["model"]["visual_backbone"] = args.visual_backbone
+    if args.pretrained_visual:
+        cfg["model"]["pretrained_visual"] = True
     if args.device is not None:
         cfg["device"] = args.device
     if args.seed is not None:
@@ -168,7 +183,11 @@ def main() -> None:
 
         index_cache = Path(dcfg["index_cache_path"])
         max_cached_welds = dcfg.get("max_cached_welds", None)
-        cache_images = bool(dcfg.get("cache_images", True))
+        cache_images = bool(dcfg.get("cache_images", False))
+        image_size = dcfg.get("image_size", cfg["model"].get("image_size", None))
+        image_channels = int(cfg["model"].get("image_channels", 1))
+        resize_mode = str(dcfg.get("resize_mode", "resize"))
+        image_norm_mode = str(dcfg.get("image_norm_mode", "thermal_zscore"))
         if args.index_cache is not None and index_cache.exists():
             index = TemporalCrossModalIndex.load_json(
                 index_cache, dataset_root=data_root, max_cached_welds=max_cached_welds
@@ -203,6 +222,10 @@ def main() -> None:
             image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
             image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
             cache_images=cache_images,
+            image_size=image_size,
+            image_channels=image_channels,
+            resize_mode=resize_mode,
+            image_norm_mode=image_norm_mode,
             seed=seed,
         )
         val_ds = LaserWeldMultimodalDataset(
@@ -213,6 +236,10 @@ def main() -> None:
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
             sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
             cache_images=cache_images,
+            image_size=image_size,
+            image_channels=image_channels,
+            resize_mode=resize_mode,
+            image_norm_mode=image_norm_mode,
             seed=seed + 1,
         )
         test_ds = LaserWeldMultimodalDataset(
@@ -223,18 +250,24 @@ def main() -> None:
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
             sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
             cache_images=cache_images,
+            image_size=image_size,
+            image_channels=image_channels,
+            resize_mode=resize_mode,
+            image_norm_mode=image_norm_mode,
             seed=seed + 2,
         )
 
         batch_size = int(cfg["train"]["batch_size"])
         num_workers = int(dcfg.get("num_workers", 0))
         pin_memory = device.type == "cuda"
+        persistent = num_workers > 0
         train_loader = DataLoader(
             train_ds,
             batch_size=batch_size,
             shuffle=True,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent,
             drop_last=False,
         )
         val_loader = DataLoader(
@@ -243,6 +276,7 @@ def main() -> None:
             shuffle=False,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent,
         )
         test_loader = DataLoader(
             test_ds,
@@ -250,6 +284,7 @@ def main() -> None:
             shuffle=False,
             num_workers=num_workers,
             pin_memory=pin_memory,
+            persistent_workers=persistent,
         )
 
         model = build_model(cfg)

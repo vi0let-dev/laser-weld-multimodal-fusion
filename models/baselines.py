@@ -69,6 +69,9 @@ class ImageOnlyNet(nn.Module):
         image_channels: int = 1,
         aux_image_channels: int = 3,
         use_dual_spectrum: bool = False,
+        visual_backbone: str = "custom_hr",
+        pretrained_visual: bool = False,
+        visual_grid_size: int = 8,
         embed_dim: int = 128,
         num_classes: int = 2,
         dropout: float = 0.15,
@@ -80,8 +83,11 @@ class ImageOnlyNet(nn.Module):
             aux_image_channels=aux_image_channels,
             embed_dim=embed_dim,
             use_dual_spectrum=use_dual_spectrum,
+            grid_size=visual_grid_size,
             dropout=dropout,
             drop_path=drop_path,
+            visual_backbone=visual_backbone,
+            pretrained_visual=pretrained_visual,
         )
         self.pool = AttentionPool1D(embed_dim)
         self.head = nn.Sequential(

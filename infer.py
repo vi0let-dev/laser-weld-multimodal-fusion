@@ -114,8 +114,10 @@ def main() -> None:
     ocfg = cfg.get("onnx", {})
     data_root = Path(args.data_root or dcfg["data_root"])
     window_samples = int(dcfg["window_samples"])
-    img_size = int(mcfg.get("image_size", 32))
+    img_size = int(mcfg.get("image_size", dcfg.get("image_size", 512)))
     img_ch = int(mcfg.get("image_channels", 1))
+    resize_mode = str(dcfg.get("resize_mode", "resize"))
+    image_norm_mode = str(dcfg.get("image_norm_mode", "thermal_zscore"))
 
     result: Dict[str, Any] = {
         "mode": args.mode,
@@ -139,6 +141,10 @@ def main() -> None:
             t_end=args.t_end,
             include_sensor_records=True,
             load_images=True,
+            target_size=img_size,
+            resize_mode=resize_mode,
+            expected_channels=img_ch,
+            norm_mode=image_norm_mode,
         )
         predictions: List[Dict[str, Any]] = []
         if qr.aligned_samples:
@@ -198,7 +204,14 @@ def main() -> None:
                 Path(args.sensor_csv), window_samples=window_samples, center_t_s=args.timestamp
             )
             if args.image_path is not None and Path(args.image_path).exists():
-                img = load_thermal_frame(args.image_path, normalize=True)
+                img = load_thermal_frame(
+                    args.image_path,
+                    normalize=True,
+                    target_size=img_size,
+                    resize_mode=resize_mode,
+                    expected_channels=img_ch,
+                    norm_mode=image_norm_mode,
+                )
                 mask = np.array([1.0, 1.0], dtype=np.float32)
                 img_path_out: Optional[str] = args.image_path
             else:
@@ -239,6 +252,10 @@ def main() -> None:
                 timestamp_s=args.timestamp,
                 max_frame_dt_s=float(dcfg.get("max_frame_dt_s", 0.25)),
                 load_image=True,
+                target_size=img_size,
+                resize_mode=resize_mode,
+                expected_channels=img_ch,
+                norm_mode=image_norm_mode,
             )
             sw = scaler.transform(sample.sensor_window) if scaler else sample.sensor_window
             img = (

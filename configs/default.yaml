@@ -18,9 +18,12 @@ data:
   max_frame_dt_s: 0.25
   include_beginning: false
   split_ratios: [0.70, 0.15, 0.15]
-  num_workers: 0
-  max_cached_welds: null  # null = cache all welds in RAM (~24 MB total)
-  cache_images: true      # cache normalized 32x32 LWIR frames in RAM (~64 MB total)
+  image_size: 512           # target input size (e.g. 512 or 1024 for >=1K imagery)
+  resize_mode: resize       # resize | center_crop
+  image_norm_mode: thermal_zscore  # thermal_zscore | imagenet | zero_one
+  num_workers: 2
+  max_cached_welds: null    # null = cache all weld sensor CSVs in RAM (~24 MB total)
+  cache_images: false       # false = stream images to avoid OOM on >=1K datasets
   # Physically faithful augmentations (NO color jitter on LWIR thermal frames)
   sensor_aug_noise_std: 0.02
   sensor_aug_scale_range: [0.95, 1.05]
@@ -35,7 +38,10 @@ model:
   num_classes: 2
   sensor_channels: 3
   image_channels: 1
-  image_size: 32
+  image_size: 512
+  visual_backbone: custom_hr  # custom_hr | custom_32 | mobilenetv3_large | convnext_atto
+  pretrained_visual: false
+  visual_grid_size: 8
   aux_image_channels: 3
   use_dual_spectrum: false
   embed_dim: 128
@@ -58,14 +64,17 @@ model:
 
 train:
   epochs: 30
-  batch_size: 32
+  batch_size: 16
+  grad_accum_steps: 2       # effective batch size = batch_size * grad_accum_steps
   lr: 1.0e-3
   weight_decay: 2.0e-2
   warmup_epochs: 3
   min_lr: 1.0e-5
   grad_clip_norm: 1.0
   label_smoothing: 0.05
-  amp: false  # FP32 avoids fp16 NaN overflow on this 0.97M model while staying fast on CUDA
+  amp: false  # FP32 avoids fp16 NaN overflow on this lightweight model while staying fast on CUDA
+  use_model_ema: true
+  model_ema_decay: 0.995
   modality_dropout_prob: 0.20
   aux_loss_weight: 0.30
   unc_loss_weight: 0.15

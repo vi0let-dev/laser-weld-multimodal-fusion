@@ -104,36 +104,102 @@ def _extract_frame_idx(filename: str) -> Optional[int]:
     return int(match.group(1)) if match else None
 
 
+def _center_crop_square(im: Image.Image) -> Image.Image:
+    w, h = im.size
+    if w == h:
+        return im
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    return im.crop((left, top, left + side, top + side))
+
+
 def load_thermal_frame(
     image_path: str | Path,
     normalize: bool = True,
     eps: float = 1e-6,
+    target_size: Optional[int] = None,
+    resize_mode: str = "resize",
+    expected_channels: int = 1,
+    norm_mode: str = "thermal_zscore",
 ) -> np.ndarray:
-    """Load a single LWIR TIFF frame as ``float32`` tensor of shape ``(1, H, W)``.
+    """Load a visual/thermal frame as ``float32`` tensor of shape ``(C, H, W)``.
 
-    Handles both Session 1 (``I;16`` raw uint16 counts) and Session 2 (``F``
-    float32 Kelvin) TIFF formats. When ``normalize=True``, applies per-frame
-    radiometric Z-score standardization which is invariant to positive affine
-    calibration transforms ``x -> a * x + b``.
+    Backward-compatible with the legacy 32x32 LWIR signature while supporting
+    arbitrary ``>=1K`` single-channel thermal or 3-channel RGB imagery via
+    configurable center-crop/resize and normalization mode:
+    - ``"thermal_zscore"``: affine-invariant per-frame Z-score (for ``I;16`` / ``F`` LWIR).
+    - ``"imagenet"``: ``[0, 1]`` scaling followed by ImageNet mean/std (for RGB).
+    - ``"zero_one"``: min-safe scaling into ``[0, 1]``.
     """
+    mode = str(resize_mode).strip().lower()
+    nmode = str(norm_mode).strip().lower()
+    exp_ch = int(expected_channels)
+
     with Image.open(image_path) as im:
-        arr = np.asarray(im, dtype=np.float32)
-
-    if arr.ndim == 3:
-        arr = arr[..., 0]
-    elif arr.ndim != 2:
-        raise ValueError(f"Expected 2D thermal frame at {image_path}, got shape {arr.shape}")
-
-    if normalize:
-        arr64 = arr.astype(np.float64)
-        mean = float(arr64.mean())
-        std = float(arr64.std())
-        if std < 1e-8:
-            arr = np.zeros_like(arr, dtype=np.float32)
+        if mode == "center_crop":
+            im = _center_crop_square(im)
+        if target_size is not None:
+            ts = int(target_size)
+            if im.size != (ts, ts):
+                im = im.resize((ts, ts), resample=Image.Resampling.BILINEAR)
+        if exp_ch == 3:
+            im = im.convert("RGB")
+            arr = np.asarray(im, dtype=np.float32)  # (H, W, 3)
         else:
-            arr = ((arr64 - mean) / (std + eps)).astype(np.float32)
+            arr = np.asarray(im, dtype=np.float32)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            elif arr.ndim != 2:
+                raise ValueError(f"Expected 2D thermal frame at {image_path}, got shape {arr.shape}")
+
+    if exp_ch == 3:
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., np.newaxis], 3, axis=-1)
+        chw = np.transpose(arr, (2, 0, 1)).astype(np.float32, copy=False)  # (3, H, W)
+        if normalize:
+            if nmode == "imagenet":
+                chw = chw / 255.0 if float(chw.max()) > 1.5 else chw
+                mean = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+                std = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+                chw = (chw - mean) / std
+            elif nmode == "zero_one":
+                max_v = float(chw.max())
+                chw = chw / 255.0 if max_v > 1.5 else np.clip(chw, 0.0, 1.0)
+            else:  # per-frame z-score fallback
+                arr64 = chw.astype(np.float64)
+                mean = arr64.mean(axis=(1, 2), keepdims=True)
+                std = arr64.std(axis=(1, 2), keepdims=True)
+                chw = np.where(std < 1e-8, 0.0, (arr64 - mean) / (std + eps)).astype(np.float32)
+        return chw.astype(np.float32, copy=False)
+
+    # Single-channel path
+    if normalize:
+        if nmode == "zero_one":
+            max_v = float(arr.max())
+            min_v = float(arr.min())
+            if max_v - min_v < 1e-8:
+                arr = np.zeros_like(arr, dtype=np.float32)
+            elif min_v >= 0.0 and max_v <= 255.0:
+                arr = arr / 255.0
+            else:
+                arr = (arr - min_v) / (max_v - min_v + eps)
+        elif nmode == "imagenet":
+            arr = arr / 255.0 if float(arr.max()) > 1.5 else arr
+            arr = (arr - 0.5) / 0.25
+        else:  # thermal_zscore (default)
+            arr64 = arr.astype(np.float64)
+            mean = float(arr64.mean())
+            std = float(arr64.std())
+            if std < 1e-8:
+                arr = np.zeros_like(arr, dtype=np.float32)
+            else:
+                arr = ((arr64 - mean) / (std + eps)).astype(np.float32)
 
     return arr[np.newaxis, :, :].astype(np.float32, copy=False)
+
+
+load_visual_frame = load_thermal_frame
 
 
 def _read_sensor_csv(csv_path: Path) -> Tuple[np.ndarray, np.ndarray]:
@@ -477,6 +543,10 @@ class TemporalCrossModalIndex:
         window_samples: Optional[int] = None,
         lag_offset_s: Optional[float] = None,
         normalize_image: bool = True,
+        target_size: Optional[int] = None,
+        resize_mode: str = "resize",
+        expected_channels: int = 1,
+        norm_mode: str = "thermal_zscore",
     ) -> AlignedSample:
         """Query nearest LWIR frame and aligned sensor window at ``timestamp_s``."""
         if weld_id not in self.welds:
@@ -510,7 +580,12 @@ class TemporalCrossModalIndex:
         img_arr = None
         if has_vis and load_image and best_frame is not None:
             img_arr = load_thermal_frame(
-                self.resolve_path(best_frame.image_path), normalize=normalize_image
+                self.resolve_path(best_frame.image_path),
+                normalize=normalize_image,
+                target_size=target_size,
+                resize_mode=resize_mode,
+                expected_channels=expected_channels,
+                norm_mode=norm_mode,
             )
 
         return AlignedSample(
@@ -536,6 +611,10 @@ class TemporalCrossModalIndex:
         window_samples: Optional[int] = None,
         lag_offset_s: Optional[float] = None,
         normalize_image: bool = True,
+        target_size: Optional[int] = None,
+        resize_mode: str = "resize",
+        expected_channels: int = 1,
+        norm_mode: str = "thermal_zscore",
     ) -> TimeRangeQueryResult:
         """Query all LWIR frames, aligned sensor windows, and raw sensor records in ``[t_start, t_end]``."""
         if weld_id not in self.welds:
@@ -560,7 +639,12 @@ class TemporalCrossModalIndex:
             img_arr = None
             if load_images:
                 img_arr = load_thermal_frame(
-                    self.resolve_path(fr.image_path), normalize=normalize_image
+                    self.resolve_path(fr.image_path),
+                    normalize=normalize_image,
+                    target_size=target_size,
+                    resize_mode=resize_mode,
+                    expected_channels=expected_channels,
+                    norm_mode=norm_mode,
                 )
             aligned.append(
                 AlignedSample(
