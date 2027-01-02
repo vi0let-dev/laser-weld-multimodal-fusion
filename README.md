@@ -46,10 +46,13 @@
 │   └── dr_qgate_net.py               # DR-QGateNet 主模型、联合损失与 ONNX 包装器
 ├── scripts/
 │   ├── prepare_data.py               # 一键拉取 BotFails 工业子集、提取帧/时序并构建对齐索引缓存
+│   ├── prepare_4sensor_data.py       # 单图像 + 4 传感器×3 特征（当前值+变化率+滚动标准差）数据准备
 │   ├── visualize_runs.py             # 训练曲线、混淆矩阵、异常区间时序图与跨实验对比表生成器
 │   ├── package_artifacts.py          # 将有用权重、日志、指标与图表打包为下载压缩包
 │   ├── colab_train.ipynb             # Colab T4 一键拉数据、训练、可视化与打包笔记本（含目录）
-│   └── kaggle_train.ipynb            # Kaggle GPU 一键拉数据、训练、可视化与打包笔记本（含目录）
+│   ├── kaggle_train.ipynb            # Kaggle GPU 一键拉数据、训练、可视化与打包笔记本（含目录）
+│   ├── colab_train_4sensor.ipynb     # Colab T4（单图像 + 4 传感器×3 特征，支持双数据源）
+│   └── kaggle_train_4sensor.ipynb    # Kaggle GPU（单图像 + 4 传感器×3 特征，支持双数据源）
 ├── tests/
 │   ├── test_temporal_index.py        # 时间对齐索引、帧级标签与分层防泄漏单元测试
 │   └── test_models_and_pipeline.py   # 全模型前/反向、1024 输入、正交性、双光谱接口与 ONNX 测试
@@ -95,6 +98,13 @@ python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data --
 运行前请在右侧 **Notebook Settings** 中开启 **Accelerator: GPU T4 x2 / GPU P100** 与 **Internet: On**；代码与数据存放在 `/tmp/multimodal_fusion/repo`，持久化输出位于 `/kaggle/working/runs` 与 `/kaggle/working/multimodal_fusion_artifacts.zip`：
 
 [![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://raw.githubusercontent.com/vi0let-dev/laser-weld-multimodal-fusion/main/scripts/kaggle_train.ipynb)
+
+### 单图像 + 4 传感器 × 3 特征（12 通道）专用版
+
+面向 **单路图像 + 4 个传感器 ×（当前值 + 变化率 + 滑动窗口标准差）= 12 通道** 的云端笔记本（模型结构、二分类流程、基线选项、日志、可视化、ONNX 导出与打包保持一致；第 4 格默认 `DATA_SOURCE = 'botfails_4sensor'` 开箱即跑，也可切换为 `'custom'` 接入自采 `episodes/<episode_id>/sensor.csv` + 单相机 `frames/`，兼容 4 列原始值或 12 列预计算特征）：
+
+- **Colab（T4）**：[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/vi0let-dev/laser-weld-multimodal-fusion/blob/main/scripts/colab_train_4sensor.ipynb)
+- **Kaggle（GPU T4 x2 / P100）**：[![Open In Kaggle](https://kaggle.com/static/images/open-in-kaggle.svg)](https://kaggle.com/kernels/welcome?src=https://raw.githubusercontent.com/vi0let-dev/laser-weld-multimodal-fusion/main/scripts/kaggle_train_4sensor.ipynb)
 
 ### 手动命令行分步运行
 
