@@ -158,6 +158,23 @@ def _split_frame_stats(ds: MultimodalAnomalyDataset) -> Dict[str, Any]:
     return {"frames": n, "normal": n - pos, "anomaly": pos, "anomaly_ratio": round(pos / max(n, 1), 4)}
 
 
+def _compute_class_weights(
+    ds: MultimodalAnomalyDataset,
+    num_classes: int,
+    power: float = 0.75,
+) -> list[float]:
+    counts = [0] * num_classes
+    for e in ds.entries:
+        if 0 <= e.label_id < num_classes:
+            counts[e.label_id] += 1
+    total = float(sum(counts))
+    if total <= 0 or any(c == 0 for c in counts):
+        return [1.0] * num_classes
+    raw = [(total / (num_classes * float(c))) ** float(power) for c in counts]
+    mean_w = sum(raw) / float(len(raw))
+    return [round(w / max(mean_w, 1e-12), 6) for w in raw]
+
+
 def main() -> None:
     args = parse_args()
     with open(args.config, "r", encoding="utf-8") as fh:
@@ -231,16 +248,24 @@ def main() -> None:
             task_episode_splits[split_name] = dict(sorted(counts.items()))
 
         standardizer = SensorStandardizer.fit(index, splits["train"])
-        scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
+        scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.92, 1.08)))
+        contrast_range = tuple(dcfg.get("image_aug_contrast_range", (0.85, 1.15)))
+        cutout_scale = tuple(dcfg.get("image_aug_cutout_scale", (0.04, 0.16)))
         train_ds = MultimodalAnomalyDataset(
             index=index,
             episode_ids=splits["train"],
             standardizer=standardizer,
             is_train=True,
-            sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
+            sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.03)),
             sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
-            image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.02)),
-            image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 4)),
+            sensor_aug_time_mask_prob=float(dcfg.get("sensor_aug_time_mask_prob", 0.0)),
+            sensor_aug_time_mask_max_len=int(dcfg.get("sensor_aug_time_mask_max_len", 0)),
+            image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
+            image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 12)),
+            image_aug_brightness_std=float(dcfg.get("image_aug_brightness_std", 0.0)),
+            image_aug_contrast_range=(float(contrast_range[0]), float(contrast_range[1])),
+            image_aug_cutout_prob=float(dcfg.get("image_aug_cutout_prob", 0.0)),
+            image_aug_cutout_scale=(float(cutout_scale[0]), float(cutout_scale[1])),
             cache_images=cache_images,
             image_size=image_size,
             image_channels=image_channels,
@@ -339,12 +364,22 @@ def main() -> None:
                 indent=2,
             )
 
+        class_weights = None
+        if bool(cfg["train"].get("use_class_weights", True)):
+            class_weights = _compute_class_weights(
+                train_ds,
+                num_classes=int(cfg["model"]["num_classes"]),
+                power=float(cfg["train"].get("class_weight_power", 0.75)),
+            )
+            print(f"[loss] Using class_weights={class_weights} (power={cfg['train'].get('class_weight_power', 0.75)})")
+
         trainer = Trainer(
             model=model,
             cfg=cfg,
             device=device,
             output_dir=output_dir,
             standardizer=standardizer,
+            class_weights=class_weights,
         )
         if args.resume:
             trainer.load_checkpoint(args.resume)

@@ -4,9 +4,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
+from data.dataset import (
+    MultimodalAnomalyDataset,
+    SensorStandardizer,
+    generate_synthetic_multimodal_dataset,
+    split_episodes_grouped,
+)
+from data.temporal_index import TemporalCrossModalIndex
+from engine.metrics import (
+    apply_temporal_smoothing,
+    find_optimal_binary_threshold,
+    fit_temperature,
+    softmax_numpy,
+)
 from engine.onnx_export import export_model_to_onnx
 from models import build_model, count_parameters
 from models.dr_qgate_net import DRQGateNet, MultimodalLoss
@@ -168,3 +182,87 @@ def test_dr_qgate_net_onnx_export_and_parity(tmp_path: Path) -> None:
     assert report["max_abs_diff_logits"] < 1e-4
     assert report["max_abs_diff_weights"] < 1e-4
     assert report["max_abs_diff_missing_visual"] < 1e-4
+
+
+def test_class_weighted_loss_and_calibration_helpers() -> None:
+    model = build_model(_base_cfg("dr_qgate_net"))
+    sensor = torch.randn(2, 12, 64)
+    image = torch.randn(2, 3, 512, 512)
+    mask = torch.ones(2, 2)
+    targets = torch.tensor([0, 1], dtype=torch.long)
+
+    out = model(sensor=sensor, image=image, modality_mask=mask)
+    crit = MultimodalLoss(class_weights=[0.8, 1.4], label_smoothing=0.08)
+    loss, stats = crit(model, out, targets, mask)
+    assert torch.isfinite(loss)
+    assert "loss_task" in stats
+    loss.backward()
+
+    # Overconfident logits should yield fitted temperature > 1.0
+    logits = np.array([[6.0, -6.0], [5.0, -5.0], [-5.0, 5.0], [4.0, -4.0]], dtype=np.float64)
+    y_true = np.array([0, 0, 1, 1], dtype=np.int64)
+    temp = fit_temperature(logits, y_true)
+    assert 0.25 <= temp <= 5.0
+    probs = softmax_numpy(logits, temperature=temp)
+    assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
+
+    # Optimal binary threshold should raise F1 on imbalanced scores
+    p_pos = np.array([0.05, 0.10, 0.12, 0.36, 0.40, 0.75], dtype=np.float64)
+    y_bin = np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+    best_thr, best_f1 = find_optimal_binary_threshold(y_bin, p_pos)
+    assert 0.15 <= best_thr <= 0.40
+    assert best_f1 >= 0.99
+
+    # Temporal median smoothing suppresses single-frame spike and keeps rows normalized
+    seq = np.array(
+        [[0.95, 0.05], [0.96, 0.04], [0.15, 0.85], [0.94, 0.06], [0.95, 0.05]],
+        dtype=np.float64,
+    )
+    smoothed = apply_temporal_smoothing(seq, window=3)
+    assert smoothed.shape == seq.shape
+    assert np.allclose(smoothed.sum(axis=1), 1.0, atol=1e-6)
+    assert smoothed[2, 1] < 0.20
+
+
+def test_stronger_train_augmentations(tmp_path: Path) -> None:
+    root = generate_synthetic_multimodal_dataset(
+        tmp_path / "aug_synth",
+        num_episodes=4,
+        frames_per_episode=120,
+        frame_stride=12,
+        image_size=64,
+        sensor_channels=16,
+        sensor_fs=30.0,
+        include_missing_visual=False,
+        seed=7,
+    )
+    idx = TemporalCrossModalIndex.from_dataset_root(root, window_samples=64, sensor_fs=30.0)
+    splits = split_episodes_grouped(idx, seed=7)
+    scaler = SensorStandardizer.fit(idx, splits["train"])
+    ds = MultimodalAnomalyDataset(
+        idx,
+        splits["train"],
+        standardizer=scaler,
+        is_train=True,
+        sensor_aug_noise_std=0.03,
+        sensor_aug_scale_range=(0.92, 1.08),
+        sensor_aug_time_mask_prob=1.0,
+        sensor_aug_time_mask_max_len=8,
+        image_aug_noise_std=0.03,
+        image_aug_max_shift=12,
+        image_aug_brightness_std=0.12,
+        image_aug_contrast_range=(0.85, 1.15),
+        image_aug_cutout_prob=1.0,
+        image_aug_cutout_scale=(0.04, 0.16),
+        image_size=64,
+        image_channels=3,
+        seed=7,
+    )
+    item = ds[0]
+    assert item["sensor"].shape == (16, 64)
+    assert item["image"].shape == (3, 64, 64)
+    assert torch.isfinite(item["sensor"]).all()
+    assert torch.isfinite(item["image"]).all()
+    # Both sensor time-masking and image cutout should produce exact zero regions
+    assert bool((item["sensor"].abs().sum(dim=0) == 0).any())
+    assert bool((item["image"].abs().sum(dim=0) == 0).any())

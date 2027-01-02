@@ -17,6 +17,7 @@ from data.temporal_index import (
     _read_sensor_array,
     load_visual_frame,
 )
+from engine.metrics import apply_temporal_smoothing
 from engine.onnx_export import export_model_to_onnx
 from engine.trainer import resolve_device
 from models import build_model
@@ -39,6 +40,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sensor_file", type=str, default=None)
     parser.add_argument("--image_path", type=str, default=None)
     parser.add_argument("--drop_image", action="store_true")
+    parser.add_argument(
+        "--smooth_window",
+        type=int,
+        default=3,
+        help="Rolling median window size for range-mode probability smoothing (<=1 disables).",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional binary decision threshold override (defaults to checkpoint calibrated value).",
+    )
     parser.add_argument("--out_json", type=str, default=None)
     parser.add_argument("--export_onnx", type=str, default=None)
     return parser.parse_args()
@@ -48,7 +61,7 @@ def _load_model_and_scaler(
     ckpt_path: Path,
     fallback_cfg: Dict[str, Any],
     device: torch.device,
-) -> tuple[torch.nn.Module, Dict[str, Any], Optional[SensorStandardizer], List[str]]:
+) -> tuple[torch.nn.Module, Dict[str, Any], Optional[SensorStandardizer], List[str], float, float]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     cfg = ckpt.get("cfg") or fallback_cfg
     model = build_model(cfg).to(device)
@@ -63,7 +76,9 @@ def _load_model_and_scaler(
         ckpt.get("label_names")
         or cfg.get("train", {}).get("label_names", ["normal", "anomaly"])
     )
-    return model, cfg, scaler, label_names
+    temperature = float(ckpt.get("temperature", 1.0))
+    decision_threshold = float(ckpt.get("decision_threshold", 0.5))
+    return model, cfg, scaler, label_names, temperature, decision_threshold
 
 
 def _predict_batch(
@@ -72,14 +87,16 @@ def _predict_batch(
     image_batch: np.ndarray,
     mask_batch: np.ndarray,
     device: torch.device,
+    temperature: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
+    temp = max(float(temperature), 1e-6)
     with torch.no_grad():
         out = model(
             sensor=torch.from_numpy(sensor_batch).to(device),
             image=torch.from_numpy(image_batch).to(device),
             modality_mask=torch.from_numpy(mask_batch).to(device),
         )
-        probs = torch.softmax(out["logits"].float(), dim=-1).cpu().numpy()
+        probs = torch.softmax(out["logits"].float() / temp, dim=-1).cpu().numpy()
         weights = out["modality_weights"].float().cpu().numpy()
     return probs, weights
 
@@ -122,9 +139,11 @@ def main() -> None:
         base_cfg = yaml.safe_load(fh)
 
     device = resolve_device(args.device or base_cfg.get("device", "auto"))
-    model, cfg, scaler, label_names = _load_model_and_scaler(
+    model, cfg, scaler, label_names, temperature, ckpt_threshold = _load_model_and_scaler(
         Path(args.checkpoint), base_cfg, device
     )
+    threshold = float(ckpt_threshold if args.threshold is None else args.threshold)
+    smooth_window = int(args.smooth_window)
     dcfg = cfg["data"]
     mcfg = cfg["model"]
     ocfg = cfg.get("onnx", {})
@@ -145,6 +164,9 @@ def main() -> None:
         "model_name": mcfg["name"],
         "visual_backbone": mcfg.get("visual_backbone", "custom_hr"),
         "image_size": img_size,
+        "temperature": round(temperature, 6),
+        "decision_threshold": round(threshold, 4),
+        "smooth_window": smooth_window if args.mode == "range" else 1,
     }
 
     if args.mode == "range":
@@ -183,9 +205,16 @@ def main() -> None:
                 np.stack(images, axis=0),
                 np.stack(masks, axis=0),
                 device=device,
+                temperature=temperature,
             )
+            if smooth_window >= 3 and len(probs) >= smooth_window:
+                probs = apply_temporal_smoothing(probs, window=smooth_window)
             for i, s in enumerate(qr.aligned_samples):
-                pred_id = int(np.argmax(probs[i]))
+                pred_id = (
+                    int(probs[i, 1] >= threshold)
+                    if len(label_names) == 2
+                    else int(np.argmax(probs[i]))
+                )
                 predictions.append(
                     {
                         "frame_index": int(s.frame_index),
@@ -247,9 +276,13 @@ def main() -> None:
                 img_path_out = None
             sw = scaler.transform(sw_raw) if scaler else sw_raw
             probs, weights = _predict_batch(
-                model, sw[None, ...], img[None, ...], mask[None, ...], device=device
+                model, sw[None, ...], img[None, ...], mask[None, ...], device=device, temperature=temperature
             )
-            pred_id = int(np.argmax(probs[0]))
+            pred_id = (
+                int(probs[0, 1] >= threshold)
+                if len(label_names) == 2
+                else int(np.argmax(probs[0]))
+            )
             result["prediction"] = {
                 "sensor_file": args.sensor_file,
                 "image_path": img_path_out,
@@ -285,9 +318,13 @@ def main() -> None:
                 else np.zeros((img_ch, img_size, img_size), dtype=np.float32)
             )
             probs, weights = _predict_batch(
-                model, sw[None, ...], img[None, ...], sample.modality_mask[None, ...], device=device
+                model, sw[None, ...], img[None, ...], sample.modality_mask[None, ...], device=device, temperature=temperature
             )
-            pred_id = int(np.argmax(probs[0]))
+            pred_id = (
+                int(probs[0, 1] >= threshold)
+                if len(label_names) == 2
+                else int(np.argmax(probs[0]))
+            )
             result["prediction"] = {
                 "episode_id": episode_id,
                 "frame_index": int(sample.frame_index),

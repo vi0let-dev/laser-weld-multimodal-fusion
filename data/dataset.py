@@ -159,8 +159,14 @@ class MultimodalAnomalyDataset(Dataset):
         is_train: bool = False,
         sensor_aug_noise_std: float = 0.0,
         sensor_aug_scale_range: Tuple[float, float] = (1.0, 1.0),
+        sensor_aug_time_mask_prob: float = 0.0,
+        sensor_aug_time_mask_max_len: int = 0,
         image_aug_noise_std: float = 0.0,
         image_aug_max_shift: int = 0,
+        image_aug_brightness_std: float = 0.0,
+        image_aug_contrast_range: Tuple[float, float] = (1.0, 1.0),
+        image_aug_cutout_prob: float = 0.0,
+        image_aug_cutout_scale: Tuple[float, float] = (0.04, 0.16),
         drop_image_prob: float = 0.0,
         sensor_noise_std: float = 0.0,
         cache_images: bool = False,
@@ -177,8 +183,14 @@ class MultimodalAnomalyDataset(Dataset):
         self.is_train = is_train
         self.sensor_aug_noise_std = float(sensor_aug_noise_std)
         self.sensor_aug_scale_range = tuple(sensor_aug_scale_range)
+        self.sensor_aug_time_mask_prob = float(sensor_aug_time_mask_prob)
+        self.sensor_aug_time_mask_max_len = int(sensor_aug_time_mask_max_len)
         self.image_aug_noise_std = float(image_aug_noise_std)
         self.image_aug_max_shift = int(image_aug_max_shift)
+        self.image_aug_brightness_std = float(image_aug_brightness_std)
+        self.image_aug_contrast_range = tuple(image_aug_contrast_range)
+        self.image_aug_cutout_prob = float(image_aug_cutout_prob)
+        self.image_aug_cutout_scale = tuple(image_aug_cutout_scale)
         self.drop_image_prob = float(drop_image_prob)
         self.sensor_noise_std = float(sensor_noise_std)
         self.cache_images = bool(cache_images)
@@ -246,16 +258,61 @@ class MultimodalAnomalyDataset(Dataset):
                 win = win + self.rng.normal(0.0, self.sensor_aug_noise_std, size=win.shape).astype(
                     np.float32
                 )
+            if (
+                self.sensor_aug_time_mask_prob > 0.0
+                and self.sensor_aug_time_mask_max_len > 0
+                and win.shape[1] >= 2
+                and self.rng.random() < self.sensor_aug_time_mask_prob
+            ):
+                max_len = min(self.sensor_aug_time_mask_max_len, max(1, win.shape[1] // 2))
+                mask_len = int(self.rng.integers(1, max_len + 1))
+                start = int(self.rng.integers(0, win.shape[1] - mask_len + 1))
+                win[:, start : start + mask_len] = 0.0
+
             if vis_valid > 0.0:
                 if self.image_aug_max_shift > 0:
                     dy = int(self.rng.integers(-self.image_aug_max_shift, self.image_aug_max_shift + 1))
                     dx = int(self.rng.integers(-self.image_aug_max_shift, self.image_aug_max_shift + 1))
                     if dy != 0 or dx != 0:
-                        img = np.roll(img, shift=(dy, dx), axis=(1, 2))
+                        _, h, w = img.shape
+                        shifted = np.zeros_like(img, dtype=np.float32)
+                        dst_y0, dst_y1 = max(0, dy), min(h, h + dy)
+                        dst_x0, dst_x1 = max(0, dx), min(w, w + dx)
+                        src_y0, src_y1 = max(0, -dy), min(h, h - dy)
+                        src_x0, src_x1 = max(0, -dx), min(w, w - dx)
+                        if dst_y1 > dst_y0 and dst_x1 > dst_x0:
+                            shifted[:, dst_y0:dst_y1, dst_x0:dst_x1] = img[
+                                :, src_y0:src_y1, src_x0:src_x1
+                            ]
+                        img = shifted
+                c_lo, c_hi = self.image_aug_contrast_range
+                if c_hi > c_lo:
+                    factor = float(self.rng.uniform(c_lo, c_hi))
+                    ch_mean = img.mean(axis=(1, 2), keepdims=True)
+                    img = ((img - ch_mean) * factor + ch_mean).astype(np.float32)
+                if self.image_aug_brightness_std > 0.0:
+                    offset = self.rng.normal(
+                        0.0, self.image_aug_brightness_std, size=(img.shape[0], 1, 1)
+                    ).astype(np.float32)
+                    img = img + offset
                 if self.image_aug_noise_std > 0.0:
                     img = img + self.rng.normal(
                         0.0, self.image_aug_noise_std, size=img.shape
                     ).astype(np.float32)
+                if (
+                    self.image_aug_cutout_prob > 0.0
+                    and self.rng.random() < self.image_aug_cutout_prob
+                ):
+                    _, h, w = img.shape
+                    s_lo, s_hi = self.image_aug_cutout_scale
+                    area_ratio = float(self.rng.uniform(s_lo, s_hi))
+                    aspect = float(self.rng.uniform(0.5, 2.0))
+                    area = max(1.0, area_ratio * float(h * w))
+                    ph = max(1, min(h, int(round(np.sqrt(area * aspect)))))
+                    pw = max(1, min(w, int(round(np.sqrt(area / aspect)))))
+                    y0 = int(self.rng.integers(0, max(1, h - ph + 1)))
+                    x0 = int(self.rng.integers(0, max(1, w - pw + 1)))
+                    img[:, y0 : y0 + ph, x0 : x0 + pw] = 0.0
         else:
             if self.sensor_noise_std > 0.0:
                 win = win + self.rng.normal(0.0, self.sensor_noise_std, size=win.shape).astype(

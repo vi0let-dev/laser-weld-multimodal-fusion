@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -149,6 +149,7 @@ class MultimodalLoss(nn.Module):
         unc_noise_std_range: Tuple[float, float] = (0.05, 0.50),
         use_aux_loss: bool = True,
         use_uq_loss: bool = True,
+        class_weights: Optional[Sequence[float]] = None,
     ) -> None:
         super().__init__()
         self.label_smoothing = float(label_smoothing)
@@ -157,6 +158,11 @@ class MultimodalLoss(nn.Module):
         self.unc_noise_std_range = tuple(unc_noise_std_range)
         self.use_aux_loss = bool(use_aux_loss)
         self.use_uq_loss = bool(use_uq_loss)
+        if class_weights is not None:
+            cw = torch.tensor(list(class_weights), dtype=torch.float32)
+        else:
+            cw = None
+        self.register_buffer("class_weights", cw)
 
     def forward(
         self,
@@ -167,7 +173,14 @@ class MultimodalLoss(nn.Module):
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         logits = outputs["logits"]
         assert isinstance(logits, torch.Tensor)
-        loss_task = F.cross_entropy(logits, targets, label_smoothing=self.label_smoothing)
+        w = (
+            self.class_weights.to(device=logits.device, dtype=logits.dtype)
+            if self.class_weights is not None
+            else None
+        )
+        loss_task = F.cross_entropy(
+            logits, targets, weight=w, label_smoothing=self.label_smoothing
+        )
         total = loss_task
         stats: Dict[str, float] = {"loss_task": float(loss_task.detach().item())}
 
@@ -183,6 +196,7 @@ class MultimodalLoss(nn.Module):
                     ce_vec = F.cross_entropy(
                         aux_logits[key],
                         targets,
+                        weight=w,
                         reduction="none",
                         label_smoothing=self.label_smoothing,
                     )

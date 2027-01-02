@@ -268,8 +268,9 @@ def _plot_inference_timeline(run_name: str, infer_data: Dict[str, Any], out_path
                 alpha=0.18,
                 label="GT Anomaly Span" if s_idx == 0 else None,
             )
+        thr = float(infer_data.get("decision_threshold", 0.5))
         ax1.plot(times, p_anom, color="tab:blue", linewidth=1.9, marker="o", markersize=2.8, label="P(anomaly)")
-        ax1.axhline(0.5, color="tab:gray", linestyle="--", linewidth=1.1, label="Threshold = 0.5")
+        ax1.axhline(thr, color="tab:gray", linestyle="--", linewidth=1.1, label=f"Threshold = {thr:.2f}")
         ax1.set_ylabel("Anomaly Probability")
         ax1.set_title("Per-Frame Anomaly Probability vs. Ground-Truth Anomaly Spans")
     else:

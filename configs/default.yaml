@@ -29,10 +29,16 @@ data:
   max_cached_episodes: null       # null = cache all 30 Hz telemetry arrays in RAM
   cache_images: false             # false = stream images to avoid OOM on >=1K imagery
   # Physically faithful augmentations
-  sensor_aug_noise_std: 0.02
-  sensor_aug_scale_range: [0.95, 1.05]
-  image_aug_noise_std: 0.02
-  image_aug_max_shift: 4
+  sensor_aug_noise_std: 0.03
+  sensor_aug_scale_range: [0.92, 1.08]
+  sensor_aug_time_mask_prob: 0.30
+  sensor_aug_time_mask_max_len: 8
+  image_aug_noise_std: 0.03
+  image_aug_max_shift: 12
+  image_aug_brightness_std: 0.12
+  image_aug_contrast_range: [0.85, 1.15]
+  image_aug_cutout_prob: 0.35
+  image_aug_cutout_scale: [0.04, 0.16]
   # Optional stress-test overrides (evaluated on val/test)
   drop_image_prob: 0.0
   sensor_noise_std: 0.0
@@ -53,8 +59,8 @@ model:
   num_heads: 4
   num_bottlenecks: 4
   ffn_expansion: 2
-  dropout: 0.15
-  drop_path: 0.10
+  dropout: 0.25
+  drop_path: 0.15
   # DR-QGateNet architecture switches
   use_dual_scale: true
   use_orthogonal: true
@@ -72,11 +78,16 @@ train:
   batch_size: 16
   grad_accum_steps: 2             # effective batch size = batch_size * grad_accum_steps
   lr: 1.0e-3
-  weight_decay: 2.0e-2
+  weight_decay: 4.0e-2
   warmup_epochs: 2
   min_lr: 1.0e-5
   grad_clip_norm: 1.0
-  label_smoothing: 0.05
+  label_smoothing: 0.08
+  use_class_weights: true
+  class_weight_power: 0.75
+  calibrate_on_val: true
+  early_stopping_patience: 6
+  early_stopping_min_delta: 1.0e-4
   amp: false  # FP32 avoids fp16 NaN overflow on this lightweight model while staying fast on CUDA
   use_model_ema: true
   model_ema_decay: 0.995
