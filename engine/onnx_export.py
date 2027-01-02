@@ -19,7 +19,7 @@ def export_model_to_onnx(
     model: nn.Module,
     output_path: str | Path,
     sensor_shape: Tuple[int, int, int] = (1, 3, 512),
-    image_shape: Tuple[int, int, int, int] = (1, 1, 32, 32),
+    image_shape: Tuple[int, int, int, int] = (1, 3, 512, 512),
     opset_version: int = 17,
     tolerance: float = 1e-4,
 ) -> Dict[str, Any]:
@@ -59,7 +59,7 @@ def export_model_to_onnx(
     onnx_model = onnx.load(str(out_file))
     onnx.checker.check_model(onnx_model)
 
-    # ONNX Runtime numerical parity check (full + missing-LWIR mask)
+    # ONNX Runtime numerical parity check (full + missing-visual mask)
     session = ort.InferenceSession(str(out_file), providers=["CPUExecutionProvider"])
     ort_logits, ort_weights = session.run(
         None,
@@ -105,7 +105,7 @@ def export_model_to_onnx(
         "file_size_bytes": int(out_file.stat().st_size),
         "max_abs_diff_logits": diff_logits,
         "max_abs_diff_weights": diff_weights,
-        "max_abs_diff_missing_lwir": diff_miss,
+        "max_abs_diff_missing_visual": diff_miss,
         "tolerance": float(tolerance),
         "passed": True,
     }

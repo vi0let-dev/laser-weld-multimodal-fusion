@@ -1,4 +1,4 @@
-"""Inference CLI supporting time-range queries, single-sample prediction, and ONNX export."""
+"""Inference CLI supporting time-range queries, single-timestamp prediction, and ONNX export."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ import yaml
 from data.dataset import SensorStandardizer
 from data.temporal_index import (
     TemporalCrossModalIndex,
-    _read_sensor_csv,
-    load_thermal_frame,
+    _read_sensor_array,
+    load_visual_frame,
 )
 from engine.onnx_export import export_model_to_onnx
 from engine.trainer import resolve_device
@@ -27,14 +27,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--checkpoint", type=str, required=True)
     parser.add_argument("--data_root", type=str, default=None)
+    parser.add_argument("--index_cache", type=str, default=None)
     parser.add_argument("--device", type=str, default=None, choices=["auto", "cuda", "cpu"])
     parser.add_argument("--mode", type=str, default="range", choices=["range", "single"])
-    parser.add_argument("--weld_id", type=str, default=None)
+    parser.add_argument("--sample_id", type=str, default=None)
     parser.add_argument("--t_start", type=float, default=None)
     parser.add_argument("--t_end", type=float, default=None)
+    parser.add_argument("--step_s", type=float, default=0.5)
     parser.add_argument("--timestamp", type=float, default=None)
-    parser.add_argument("--sensor_csv", type=str, default=None)
+    parser.add_argument("--sensor_file", type=str, default=None)
     parser.add_argument("--image_path", type=str, default=None)
+    parser.add_argument("--drop_image", action="store_true")
     parser.add_argument("--out_json", type=str, default=None)
     parser.add_argument("--export_onnx", type=str, default=None)
     return parser.parse_args()
@@ -56,7 +59,8 @@ def _load_model_and_scaler(
         else None
     )
     label_names = list(
-        ckpt.get("label_names") or cfg.get("train", {}).get("label_names", ["sound", "unsound"])
+        ckpt.get("label_names")
+        or cfg.get("train", {}).get("label_names", ["sharp", "used", "dulled"])
     )
     return model, cfg, scaler, label_names
 
@@ -79,25 +83,36 @@ def _predict_batch(
     return probs, weights
 
 
-def _window_from_csv(
-    csv_path: Path,
+def _window_from_file(
+    sensor_path: Path,
     window_samples: int,
+    sensor_fs: float,
     center_t_s: Optional[float] = None,
 ) -> tuple[np.ndarray, float, float]:
-    t_arr, probes = _read_sensor_csv(csv_path)
-    n = int(t_arr.shape[0])
-    target = float(t_arr[n // 2] if center_t_s is None else center_t_s)
-    pos = int(np.searchsorted(t_arr, target))
-    idx_c = max(0, min(n - 1, pos))
+    forces = _read_sensor_array(sensor_path)
+    n = int(forces.shape[1])
+    idx_c = n // 2 if center_t_s is None else max(0, min(n - 1, int(round(center_t_s * sensor_fs))))
     half_l = window_samples // 2
     half_r = window_samples - half_l
     raw_s, raw_e = idx_c - half_l, idx_c + half_r
     v_s, v_e = max(0, raw_s), min(n, raw_e)
-    sl = probes[:, v_s:v_e]
+    sl = forces[:, v_s:v_e]
     pad_l, pad_r = v_s - raw_s, raw_e - v_e
     if pad_l > 0 or pad_r > 0:
         sl = np.pad(sl, ((0, 0), (pad_l, pad_r)), mode="edge")
-    return sl.astype(np.float32), float(t_arr[v_s]), float(t_arr[v_e - 1])
+    return sl.astype(np.float32), float(v_s / sensor_fs), float((v_e - 1) / sensor_fs)
+
+
+def _load_index(args: argparse.Namespace, data_root: Path, dcfg: Dict[str, Any]) -> TemporalCrossModalIndex:
+    if args.index_cache is not None and Path(args.index_cache).is_file():
+        return TemporalCrossModalIndex.load_json(args.index_cache, dataset_root=data_root)
+    return TemporalCrossModalIndex.from_dataset_root(
+        dataset_root=data_root,
+        window_samples=int(dcfg["window_samples"]),
+        sensor_fs=float(dcfg["sensor_fs"]),
+        lag_offset_s=float(dcfg.get("lag_offset_s", 0.0)),
+        visual_modality=str(dcfg.get("visual_modality", "tool")),
+    )
 
 
 def main() -> None:
@@ -114,33 +129,32 @@ def main() -> None:
     ocfg = cfg.get("onnx", {})
     data_root = Path(args.data_root or dcfg["data_root"])
     window_samples = int(dcfg["window_samples"])
+    sensor_fs = float(dcfg["sensor_fs"])
     img_size = int(mcfg.get("image_size", dcfg.get("image_size", 512)))
-    img_ch = int(mcfg.get("image_channels", 1))
+    img_ch = int(mcfg.get("image_channels", 3))
     resize_mode = str(dcfg.get("resize_mode", "resize"))
-    image_norm_mode = str(dcfg.get("image_norm_mode", "thermal_zscore"))
+    image_norm_mode = str(dcfg.get("image_norm_mode", "imagenet"))
 
     result: Dict[str, Any] = {
         "mode": args.mode,
         "checkpoint": args.checkpoint,
         "model_name": mcfg["name"],
+        "visual_backbone": mcfg.get("visual_backbone", "custom_hr"),
+        "image_size": img_size,
     }
 
     if args.mode == "range":
-        if not args.weld_id or args.t_start is None or args.t_end is None:
-            raise ValueError("--mode range requires --weld_id, --t_start, and --t_end.")
-        index = TemporalCrossModalIndex.from_dataset_root(
-            dataset_root=data_root,
-            window_samples=window_samples,
-            sensor_fs=float(dcfg["sensor_fs"]),
-            lag_offset_s=float(dcfg["lag_offset_s"]),
-            include_beginning=bool(dcfg.get("include_beginning", False)),
-        )
+        if not args.sample_id or args.t_start is None or args.t_end is None:
+            raise ValueError("--mode range requires --sample_id, --t_start, and --t_end.")
+        index = _load_index(args, data_root, dcfg)
         qr = index.query_by_time_range(
-            args.weld_id,
+            args.sample_id,
             t_start=args.t_start,
             t_end=args.t_end,
+            step_s=args.step_s,
             include_sensor_records=True,
             load_images=True,
+            drop_image=args.drop_image,
             target_size=img_size,
             resize_mode=resize_mode,
             expected_channels=img_ch,
@@ -148,15 +162,17 @@ def main() -> None:
         )
         predictions: List[Dict[str, Any]] = []
         if qr.aligned_samples:
-            sensors = []
-            images = []
-            masks = []
-            for s in qr.aligned_samples:
-                sw = scaler.transform(s.sensor_window) if scaler else s.sensor_window
-                sensors.append(sw)
-                img = s.image if s.image is not None else np.zeros((img_ch, img_size, img_size), np.float32)
-                images.append(img)
-                masks.append(s.modality_mask)
+            sensors = [
+                scaler.transform(s.sensor_window) if scaler else s.sensor_window
+                for s in qr.aligned_samples
+            ]
+            images = [
+                s.image
+                if s.image is not None
+                else np.zeros((img_ch, img_size, img_size), np.float32)
+                for s in qr.aligned_samples
+            ]
+            masks = [s.modality_mask for s in qr.aligned_samples]
             probs, weights = _predict_batch(
                 model,
                 np.stack(sensors, axis=0),
@@ -166,12 +182,11 @@ def main() -> None:
             )
             for i, s in enumerate(qr.aligned_samples):
                 pred_id = int(np.argmax(probs[i]))
-                fr = s.frame
+                rec = s.record
                 predictions.append(
                     {
-                        "frame_idx": fr.frame_idx if fr else None,
                         "timestamp_s": round(s.query_timestamp_s, 6),
-                        "image_path": fr.image_path if fr else None,
+                        "image_path": rec.image_path if (rec and s.image is not None) else None,
                         "sensor_window_t_range": [
                             round(s.sensor_window_start_s, 6),
                             round(s.sensor_window_end_s, 6),
@@ -184,27 +199,33 @@ def main() -> None:
                             label_names[c]: round(float(probs[i, c]), 6)
                             for c in range(len(label_names))
                         },
-                        "gt_label": fr.label_name if fr else None,
+                        "gt_label": rec.label_name if rec else None,
                     }
                 )
         result.update(
             {
-                "weld_id": args.weld_id,
-                "t_start": args.t_start,
-                "t_end": args.t_end,
-                "num_sensor_records": int(qr.sensor_records.shape[1]) if qr.sensor_records is not None else 0,
-                "num_frames": len(predictions),
+                "sample_id": args.sample_id,
+                "t_start": qr.t_start,
+                "t_end": qr.t_end,
+                "step_s": qr.step_s,
+                "num_sensor_records": (
+                    int(qr.sensor_records.shape[1]) if qr.sensor_records is not None else 0
+                ),
+                "num_windows": len(predictions),
                 "predictions": predictions,
             }
         )
 
     else:  # single mode
-        if args.sensor_csv is not None:
-            sw_raw, win_s, win_e = _window_from_csv(
-                Path(args.sensor_csv), window_samples=window_samples, center_t_s=args.timestamp
+        if args.sensor_file is not None:
+            sw_raw, win_s, win_e = _window_from_file(
+                Path(args.sensor_file),
+                window_samples=window_samples,
+                sensor_fs=sensor_fs,
+                center_t_s=args.timestamp,
             )
-            if args.image_path is not None and Path(args.image_path).exists():
-                img = load_thermal_frame(
+            if (not args.drop_image) and args.image_path and Path(args.image_path).is_file():
+                img = load_visual_frame(
                     args.image_path,
                     normalize=True,
                     target_size=img_size,
@@ -224,7 +245,7 @@ def main() -> None:
             )
             pred_id = int(np.argmax(probs[0]))
             result["prediction"] = {
-                "sensor_csv": args.sensor_csv,
+                "sensor_file": args.sensor_file,
                 "image_path": img_path_out,
                 "sensor_window_t_range": [round(win_s, 6), round(win_e, 6)],
                 "modality_mask": [float(x) for x in mask],
@@ -236,22 +257,16 @@ def main() -> None:
                 },
             }
         else:
-            if not args.weld_id or args.timestamp is None:
+            if not args.sample_id or args.timestamp is None:
                 raise ValueError(
-                    "--mode single requires either (--weld_id and --timestamp) or --sensor_csv."
+                    "--mode single requires either (--sample_id and --timestamp) or --sensor_file."
                 )
-            index = TemporalCrossModalIndex.from_dataset_root(
-                dataset_root=data_root,
-                window_samples=window_samples,
-                sensor_fs=float(dcfg["sensor_fs"]),
-                lag_offset_s=float(dcfg["lag_offset_s"]),
-                include_beginning=bool(dcfg.get("include_beginning", False)),
-            )
+            index = _load_index(args, data_root, dcfg)
             sample = index.query_at_timestamp(
-                args.weld_id,
+                args.sample_id,
                 timestamp_s=args.timestamp,
-                max_frame_dt_s=float(dcfg.get("max_frame_dt_s", 0.25)),
                 load_image=True,
+                drop_image=args.drop_image,
                 target_size=img_size,
                 resize_mode=resize_mode,
                 expected_channels=img_ch,
@@ -267,14 +282,11 @@ def main() -> None:
                 model, sw[None, ...], img[None, ...], sample.modality_mask[None, ...], device=device
             )
             pred_id = int(np.argmax(probs[0]))
-            fr = sample.frame
+            rec = sample.record
             result["prediction"] = {
-                "weld_id": args.weld_id,
+                "sample_id": args.sample_id,
                 "query_timestamp_s": args.timestamp,
-                "matched_frame_idx": fr.frame_idx if fr else None,
-                "matched_frame_timestamp_s": round(fr.timestamp_s, 6) if fr else None,
-                "frame_dt_s": round(sample.frame_dt_s, 6) if sample.frame_dt_s is not None else None,
-                "image_path": fr.image_path if fr else None,
+                "image_path": rec.image_path if (rec and sample.image is not None) else None,
                 "sensor_window_t_range": [
                     round(sample.sensor_window_start_s, 6),
                     round(sample.sensor_window_end_s, 6),
@@ -287,7 +299,7 @@ def main() -> None:
                 "probabilities": {
                     label_names[c]: round(float(probs[0, c]), 6) for c in range(len(label_names))
                 },
-                "gt_label": fr.label_name if fr else None,
+                "gt_label": rec.label_name if rec else None,
             }
 
     if args.export_onnx:

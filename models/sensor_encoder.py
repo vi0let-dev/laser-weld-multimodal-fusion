@@ -80,13 +80,13 @@ class ModernConv1DBlock(nn.Module):
 
 
 class DualScaleModernConvEncoder(nn.Module):
-    """Dual-scale inductive probe encoder mapping ``(B, 3, 512) -> (B, 16, D)``.
+    """Dual-scale 1D sensor encoder mapping ``(B, 3, 512) -> (B, 16, D)``.
 
     - **Macro-Trend branch**: ``AvgPool1d(4)`` -> ``Patch Conv1d(k=8, s=8)`` ->
-      2x ``ModernConv1DBlock``. Preserves absolute joint gap drift (mm).
+      2x ``ModernConv1DBlock``. Preserves low-frequency force magnitude drift.
     - **Micro-Dynamic branch**: window-centered ``x - mean_t(x)`` ->
-      ``Patch Conv1d(k=32, s=32)`` -> 2x ``ModernConv1DBlock``. Captures fast
-      oscillations and local discontinuity transients.
+      ``Patch Conv1d(k=32, s=32)`` -> 2x ``ModernConv1DBlock``. Captures high-frequency
+      oscillations and transient cutting force fluctuations.
     - Also accepts an optional explicit ``x_hf`` tensor for future dual-rate
       (low-rate + high-rate) sensor datasets.
     """

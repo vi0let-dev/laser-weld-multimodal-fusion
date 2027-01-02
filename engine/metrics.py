@@ -1,4 +1,4 @@
-"""Classification and calibration metrics for multimodal weld quality evaluation."""
+"""Classification and calibration metrics for multimodal industrial state evaluation."""
 
 from __future__ import annotations
 

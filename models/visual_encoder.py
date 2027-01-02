@@ -4,7 +4,7 @@ Supports four visual backbone modes via ``visual_backbone``:
 - ``"custom_hr"`` (default): 4x early downsampling stem + 4-stage ``InvertedResidualSE``
   backbone (32x total stride) + ONNX-safe multi-scale pooling fusion -> ``8x8`` tokens.
   Suitable for 512x512, 1024x1024, or higher-resolution self-collected imagery.
-- ``"custom_32"``: legacy stride-1 stem (8x total stride) tailored for 32x32 LWIR frames.
+- ``"custom_32"``: legacy stride-1 stem (8x total stride) for compact 32x32 frames.
 - ``"mobilenetv3_large"``: optional lightweight ``timm`` pretrained backbone
   (``mobilenetv3_large_100``), lazy-imported only when selected.
 - ``"convnext_atto"``: optional lightweight ``timm`` pretrained backbone

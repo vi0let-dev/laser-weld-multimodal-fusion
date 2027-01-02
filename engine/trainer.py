@@ -137,7 +137,7 @@ class Trainer:
         mcfg = cfg["model"]
         self.model_name = str(mcfg["name"]).lower()
         self.num_classes = int(mcfg["num_classes"])
-        self.label_names = list(tcfg.get("label_names", ["sound", "unsound"]))
+        self.label_names = list(tcfg.get("label_names", ["sharp", "used", "dulled"]))
 
         self.epochs = int(tcfg["epochs"])
         self.lr = float(tcfg["lr"])

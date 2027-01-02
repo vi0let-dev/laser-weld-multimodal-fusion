@@ -1,4 +1,4 @@
-# Unified configuration for Laser Beam Butt Welding Multimodal Fusion (DR-QGateNet)
+# Unified configuration for High-Resolution Industrial Multimodal Fusion (DR-QGateNet on Nonastreda)
 # All paths are relative to the repository root; zero hardcoded absolute paths.
 
 seed: 42
@@ -6,43 +6,41 @@ device: auto  # auto | cuda | cpu
 output_dir: outputs
 
 data:
-  download_url: "https://ndownloader.figshare.com/files/50684688"
-  expected_bytes: 90442191
-  zip_path: data/raw/Dataset.zip
-  extract_dir: data/raw
-  data_root: data/raw/Dataset
+  hf_repo_id: "hubtru/nonastreda"
+  data_root: data/raw/nonastreda
   index_cache_path: data/processed/temporal_index.json
+  visual_modality: tool          # tool (3100x1000 RGB) | chip (1024x1024 RGB)
+  include_aux_work: false        # optional grayscale work/*.png (512x512)
   sensor_fs: 1000.0
   window_samples: 512
   lag_offset_s: 0.0
-  max_frame_dt_s: 0.25
-  include_beginning: false
-  split_ratios: [0.70, 0.15, 0.15]
-  image_size: 512           # target input size (e.g. 512 or 1024 for >=1K imagery)
-  resize_mode: resize       # resize | center_crop
-  image_norm_mode: thermal_zscore  # thermal_zscore | imagenet | zero_one
+  split_ratios: [0.60, 0.20, 0.20]  # strict tool_id grouped split (6 / 2 / 2 tools)
+  windows_per_sample: 4          # random cutting-force windows per sample per train epoch
+  image_size: 512                # target input size (e.g. 512 or 1024 for >=1K imagery)
+  resize_mode: resize            # resize | center_crop
+  image_norm_mode: imagenet      # imagenet | zero_one | zscore
   num_workers: 2
-  max_cached_welds: null    # null = cache all weld sensor CSVs in RAM (~24 MB total)
-  cache_images: false       # false = stream images to avoid OOM on >=1K datasets
-  # Physically faithful augmentations (NO color jitter on LWIR thermal frames)
+  max_cached_samples: null       # null = cache all 1 kHz force arrays in RAM
+  cache_images: false            # false = stream >=1K images to avoid OOM
+  # Physically faithful augmentations
   sensor_aug_noise_std: 0.02
   sensor_aug_scale_range: [0.95, 1.05]
-  image_aug_noise_std: 0.03
-  image_aug_max_shift: 2
+  image_aug_noise_std: 0.02
+  image_aug_max_shift: 4
   # Optional stress-test overrides (evaluated on val/test)
   drop_image_prob: 0.0
   sensor_noise_std: 0.0
 
 model:
   name: dr_qgate_net  # sensor_only | image_only | dr_qgate_net
-  num_classes: 2
+  num_classes: 3
   sensor_channels: 3
-  image_channels: 1
+  image_channels: 3
   image_size: 512
-  visual_backbone: custom_hr  # custom_hr | custom_32 | mobilenetv3_large | convnext_atto
+  visual_backbone: custom_hr     # custom_hr | custom_32 | mobilenetv3_large | convnext_atto
   pretrained_visual: false
   visual_grid_size: 8
-  aux_image_channels: 3
+  aux_image_channels: 1
   use_dual_spectrum: false
   embed_dim: 128
   num_heads: 4
@@ -65,7 +63,7 @@ model:
 train:
   epochs: 30
   batch_size: 16
-  grad_accum_steps: 2       # effective batch size = batch_size * grad_accum_steps
+  grad_accum_steps: 2            # effective batch size = batch_size * grad_accum_steps
   lr: 1.0e-3
   weight_decay: 2.0e-2
   warmup_epochs: 3
@@ -80,8 +78,8 @@ train:
   unc_loss_weight: 0.15
   save_every_epoch: true
   log_interval: 10
-  # Class mapping (matches Preprocessed/LWIR/Labels/*.csv)
-  label_names: ["sound", "unsound"]
+  # Class mapping (matches hubtru/nonastreda image_label)
+  label_names: ["sharp", "used", "dulled"]
 
 onnx:
   opset_version: 17

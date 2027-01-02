@@ -13,13 +13,13 @@ from models.visual_encoder import ExtensibleVisualEncoder
 
 
 class SensorOnlyNet(nn.Module):
-    """Unimodal inductive-probe baseline (ignores image branch)."""
+    """Unimodal force-sensor baseline (ignores image branch)."""
 
     def __init__(
         self,
         sensor_channels: int = 3,
         embed_dim: int = 128,
-        num_classes: int = 2,
+        num_classes: int = 3,
         use_dual_scale: bool = True,
         dropout: float = 0.15,
         drop_path: float = 0.10,
@@ -62,18 +62,18 @@ class SensorOnlyNet(nn.Module):
 
 
 class ImageOnlyNet(nn.Module):
-    """Unimodal LWIR thermal image baseline (ignores sensor branch)."""
+    """Unimodal high-resolution RGB image baseline (ignores sensor branch)."""
 
     def __init__(
         self,
-        image_channels: int = 1,
-        aux_image_channels: int = 3,
+        image_channels: int = 3,
+        aux_image_channels: int = 1,
         use_dual_spectrum: bool = False,
         visual_backbone: str = "custom_hr",
         pretrained_visual: bool = False,
         visual_grid_size: int = 8,
         embed_dim: int = 128,
-        num_classes: int = 2,
+        num_classes: int = 3,
         dropout: float = 0.15,
         drop_path: float = 0.10,
     ) -> None:

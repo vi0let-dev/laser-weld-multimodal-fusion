@@ -1,7 +1,8 @@
-"""Training CLI entry point for Laser Beam Butt Welding multimodal fusion.
+"""Training CLI entry point for Nonastreda high-resolution multimodal fusion.
 
-Supports ``--fast_dev_run`` (CPU smoke testing), ``--resume`` checkpoint
-continuation, and ``--synthetic`` isomorphic mini-dataset generation.
+Supports ``--fast_dev_run`` (smoke testing), ``--resume`` checkpoint continuation,
+``--synthetic`` isomorphic mini-dataset generation, and visual backbone / resolution
+overrides (``--image_size``, ``--visual_backbone``, ``--pretrained_visual``).
 """
 
 from __future__ import annotations
@@ -18,10 +19,10 @@ import yaml
 from torch.utils.data import DataLoader
 
 from data.dataset import (
-    LaserWeldMultimodalDataset,
+    MultimodalToolWearDataset,
     SensorStandardizer,
-    generate_synthetic_weld_dataset,
-    split_welds_stratified,
+    generate_synthetic_multimodal_dataset,
+    split_tools_grouped,
 )
 from data.temporal_index import TemporalCrossModalIndex
 from engine.trainer import Trainer, resolve_device, seed_everything
@@ -59,14 +60,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--fast_dev_run",
         action="store_true",
-        help="Run at most 2 batches per epoch for rapid CPU smoke verification.",
+        help="Run at most 2 batches per epoch for rapid smoke verification.",
     )
     parser.add_argument(
         "--synthetic",
         action="store_true",
-        help="Generate an isomorphic miniature synthetic dataset if data_root is absent.",
+        help="Generate a tiny isomorphic synthetic dataset if data_root is absent.",
     )
-    # Stress-test overrides (applied on val/test sets)
     parser.add_argument("--drop_image_prob", type=float, default=None)
     parser.add_argument("--sensor_noise_std", type=float, default=None)
     return parser.parse_args()
@@ -175,22 +175,24 @@ def main() -> None:
 
         dcfg = cfg["data"]
         data_root = Path(dcfg["data_root"])
-        if args.synthetic and not (data_root / "Raw").exists():
-            print(f"[train] Generating synthetic dataset at: {data_root}")
-            generate_synthetic_weld_dataset(
-                data_root, num_welds_per_config=4, include_missing_lwir=True, seed=seed
+        if args.synthetic and not (data_root / "metadata.csv").is_file():
+            print(f"[train] Generating synthetic Nonastreda-format dataset at: {data_root}")
+            generate_synthetic_multimodal_dataset(
+                data_root, num_tools=5, samples_per_tool=6, image_size=64, seed=seed
             )
 
         index_cache = Path(dcfg["index_cache_path"])
-        max_cached_welds = dcfg.get("max_cached_welds", None)
+        max_cached_samples = dcfg.get("max_cached_samples", None)
         cache_images = bool(dcfg.get("cache_images", False))
-        image_size = dcfg.get("image_size", cfg["model"].get("image_size", None))
-        image_channels = int(cfg["model"].get("image_channels", 1))
+        image_size = dcfg.get("image_size", cfg["model"].get("image_size", 512))
+        image_channels = int(cfg["model"].get("image_channels", 3))
         resize_mode = str(dcfg.get("resize_mode", "resize"))
-        image_norm_mode = str(dcfg.get("image_norm_mode", "thermal_zscore"))
-        if args.index_cache is not None and index_cache.exists():
+        image_norm_mode = str(dcfg.get("image_norm_mode", "imagenet"))
+        windows_per_sample = int(dcfg.get("windows_per_sample", 4))
+
+        if args.index_cache is not None and index_cache.is_file():
             index = TemporalCrossModalIndex.load_json(
-                index_cache, dataset_root=data_root, max_cached_welds=max_cached_welds
+                index_cache, dataset_root=data_root, max_cached_samples=max_cached_samples
             )
         else:
             index = TemporalCrossModalIndex.from_dataset_root(
@@ -198,29 +200,39 @@ def main() -> None:
                 window_samples=int(dcfg["window_samples"]),
                 sensor_fs=float(dcfg["sensor_fs"]),
                 lag_offset_s=float(dcfg["lag_offset_s"]),
-                include_beginning=bool(dcfg.get("include_beginning", False)),
-                max_cached_welds=max_cached_welds,
+                visual_modality=str(dcfg.get("visual_modality", "tool")),
+                max_cached_samples=max_cached_samples,
             )
 
-        splits = split_welds_stratified(
+        splits = split_tools_grouped(
             index,
-            split_ratios=tuple(dcfg.get("split_ratios", (0.70, 0.15, 0.15))),
+            split_ratios=tuple(dcfg.get("split_ratios", (0.60, 0.20, 0.20))),
             seed=seed,
         )
+        tool_splits = {
+            k: sorted({index.samples[s].tool_id for s in v if s in index.samples})
+            for k, v in splits.items()
+        }
         print(f"[data] Index summary: {index.summary()}")
-        print(f"[data] Stratified weld splits: {splits}")
+        print(f"[data] Tool-grouped splits (zero leakage): {tool_splits}")
+        print(
+            f"[data] Sample counts: train={len(splits['train'])} "
+            f"(x{windows_per_sample} windows/epoch) | val={len(splits['val'])} | "
+            f"test={len(splits['test'])}"
+        )
 
         standardizer = SensorStandardizer.fit(index, splits["train"])
         scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
-        train_ds = LaserWeldMultimodalDataset(
+        train_ds = MultimodalToolWearDataset(
             index=index,
-            weld_ids=splits["train"],
+            sample_ids=splits["train"],
             standardizer=standardizer,
             is_train=True,
+            windows_per_sample=windows_per_sample,
             sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
             sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
-            image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
-            image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
+            image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.02)),
+            image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 4)),
             cache_images=cache_images,
             image_size=image_size,
             image_channels=image_channels,
@@ -228,9 +240,9 @@ def main() -> None:
             image_norm_mode=image_norm_mode,
             seed=seed,
         )
-        val_ds = LaserWeldMultimodalDataset(
+        val_ds = MultimodalToolWearDataset(
             index=index,
-            weld_ids=splits["val"],
+            sample_ids=splits["val"],
             standardizer=standardizer,
             is_train=False,
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
@@ -242,9 +254,9 @@ def main() -> None:
             image_norm_mode=image_norm_mode,
             seed=seed + 1,
         )
-        test_ds = LaserWeldMultimodalDataset(
+        test_ds = MultimodalToolWearDataset(
             index=index,
-            weld_ids=splits["test"],
+            sample_ids=splits["test"],
             standardizer=standardizer,
             is_train=False,
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
@@ -258,7 +270,7 @@ def main() -> None:
         )
 
         batch_size = int(cfg["train"]["batch_size"])
-        num_workers = int(dcfg.get("num_workers", 0))
+        num_workers = int(dcfg.get("num_workers", 2))
         pin_memory = device.type == "cuda"
         persistent = num_workers > 0
         train_loader = DataLoader(
@@ -290,14 +302,15 @@ def main() -> None:
         model = build_model(cfg)
         params = count_parameters(model)
         print(
-            f"[model] name={cfg['model']['name']} | device={device} | "
+            f"[model] name={cfg['model']['name']} | backbone={cfg['model'].get('visual_backbone')} | "
+            f"image_size={image_size} | device={device} | "
             f"params_total={params['total']:,} | trainable={params['trainable']:,}"
         )
 
         with (output_dir / "resolved_config.yaml").open("w", encoding="utf-8") as fh:
             yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
         with (output_dir / "splits.json").open("w", encoding="utf-8") as fh:
-            json.dump(splits, fh, indent=2)
+            json.dump({"tool_splits": tool_splits, "sample_splits": splits}, fh, indent=2)
 
         trainer = Trainer(
             model=model,

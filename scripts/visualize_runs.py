@@ -14,6 +14,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+DEFAULT_CLASS_NAMES = ["sharp", "used", "dulled"]
+
 
 def _load_json(path: Path) -> Optional[Any]:
     if not path.is_file():
@@ -73,7 +75,6 @@ def _plot_training_curves(run_name: str, history: List[Dict[str, Any]], out_path
     fig, axes = plt.subplots(2, 2, figsize=(12, 8), dpi=150)
     fig.suptitle(f"Training Curves — {run_name}", fontsize=13, fontweight="bold")
 
-    # 1. Train vs Val Loss
     ax = axes[0, 0]
     ax.plot(epochs, train_loss, label="Train Loss", linewidth=1.8)
     ax.plot(epochs, val_loss, label="Val Loss", linewidth=1.8)
@@ -85,7 +86,6 @@ def _plot_training_curves(run_name: str, history: List[Dict[str, Any]], out_path
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
-    # 2. Macro-F1 & Accuracy
     ax = axes[0, 1]
     ax.plot(epochs, train_f1, label="Train Macro-F1", linewidth=1.6, alpha=0.85)
     ax.plot(epochs, val_f1, label="Val Macro-F1", linewidth=2.0)
@@ -106,7 +106,6 @@ def _plot_training_curves(run_name: str, history: List[Dict[str, Any]], out_path
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
-    # 3. Val AUROC & ECE (twin y-axis)
     ax = axes[1, 0]
     lines = []
     labels = []
@@ -129,11 +128,10 @@ def _plot_training_curves(run_name: str, history: List[Dict[str, Any]], out_path
     if lines:
         ax.legend(lines, labels, fontsize=8, loc="best")
 
-    # 4. Modality weights evolution (or LR schedule fallback)
     ax = axes[1, 1]
     if w_epochs:
         ax.plot(w_epochs, w_sensor, label="Sensor Weight", linewidth=1.8)
-        ax.plot(w_epochs, w_visual, label="LWIR Visual Weight", linewidth=1.8)
+        ax.plot(w_epochs, w_visual, label="Visual Weight", linewidth=1.8)
         ax.set_ylim(0.0, 1.0)
         ax.set_title("Mean Modality Weights (Val)")
         ax.set_xlabel("Epoch")
@@ -169,7 +167,7 @@ def _plot_confusion_matrix(
     n_cls = cm.shape[0]
     names = label_names[:n_cls] if len(label_names) >= n_cls else [f"Class {i}" for i in range(n_cls)]
 
-    fig, ax = plt.subplots(figsize=(5.5, 4.8), dpi=150)
+    fig, ax = plt.subplots(figsize=(5.8, 5.0), dpi=150)
     im = ax.imshow(cm_norm, cmap="Blues", vmin=0.0, vmax=1.0)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
@@ -185,23 +183,14 @@ def _plot_confusion_matrix(
             val = int(round(cm[i, j]))
             pct = cm_norm[i, j] * 100.0
             txt_color = "white" if cm_norm[i, j] > 0.55 else "black"
-            ax.text(j, i, f"{val}\n({pct:.1f}%)", ha="center", va="center", color=txt_color, fontsize=10)
+            ax.text(j, i, f"{val}\n({pct:.1f}%)", ha="center", va="center", color=txt_color, fontsize=9)
 
-    acc = test_metrics.get("accuracy")
-    f1 = test_metrics.get("macro_f1")
-    auroc = test_metrics.get("auroc")
-    ece = test_metrics.get("ece")
     parts = []
-    if acc is not None:
-        parts.append(f"Acc={acc:.4f}")
-    if f1 is not None:
-        parts.append(f"F1={f1:.4f}")
-    if auroc is not None:
-        parts.append(f"AUROC={auroc:.4f}")
-    if ece is not None:
-        parts.append(f"ECE={ece:.4f}")
-    subtitle = " | ".join(parts)
-    ax.set_title(f"Test Confusion Matrix — {run_name}\n{subtitle}", fontsize=10)
+    for k, label in (("accuracy", "Acc"), ("macro_f1", "F1"), ("auroc", "AUROC"), ("ece", "ECE")):
+        v = test_metrics.get(k)
+        if v is not None:
+            parts.append(f"{label}={float(v):.4f}")
+    ax.set_title(f"Test Confusion Matrix — {run_name}\n{' | '.join(parts)}", fontsize=10)
 
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -214,8 +203,8 @@ def _plot_inference_timeline(run_name: str, infer_data: Dict[str, Any], out_path
     if not preds:
         return
     times = [float(p.get("timestamp_s", 0.0)) for p in preds]
-    p_unsound = [float((p.get("probabilities") or {}).get("unsound", 0.0)) for p in preds]
-    gt_labels = [str(p.get("gt_label") or "").lower() for p in preds]
+    class_keys = list((preds[0].get("probabilities") or {}).keys()) or list(DEFAULT_CLASS_NAMES)
+    gt_label = str(preds[0].get("gt_label") or "")
 
     w_sensor = []
     w_visual = []
@@ -224,30 +213,27 @@ def _plot_inference_timeline(run_name: str, infer_data: Dict[str, Any], out_path
         w_sensor.append(float(mw[0]) if len(mw) > 0 else np.nan)
         w_visual.append(float(mw[1]) if len(mw) > 1 else np.nan)
 
-    weld_id = infer_data.get("weld_id", "unknown")
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 6.2), dpi=150, sharex=True)
-    fig.suptitle(f"Inference Timeline ({weld_id}) — {run_name}", fontsize=12, fontweight="bold")
+    entity_id = infer_data.get("sample_id") or "sample"
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10.5, 6.4), dpi=150, sharex=True)
+    title_suffix = f" (GT: {gt_label})" if gt_label else ""
+    fig.suptitle(
+        f"Inference Timeline ({entity_id}{title_suffix}) — {run_name}",
+        fontsize=12,
+        fontweight="bold",
+    )
 
-    ax1.plot(times, p_unsound, color="tab:blue", linewidth=1.6, label="P(unsound)")
-    ax1.axhline(0.5, color="gray", linestyle="--", linewidth=1.0, label="Threshold = 0.5")
-
-    sound_t = [t for t, g in zip(times, gt_labels) if g == "sound"]
-    sound_p = [p for p, g in zip(p_unsound, gt_labels) if g == "sound"]
-    unsound_t = [t for t, g in zip(times, gt_labels) if g == "unsound"]
-    unsound_p = [p for p, g in zip(p_unsound, gt_labels) if g == "unsound"]
-    if sound_t:
-        ax1.scatter(sound_t, sound_p, color="tab:green", s=22, alpha=0.8, label="GT: sound")
-    if unsound_t:
-        ax1.scatter(unsound_t, unsound_p, color="tab:red", s=22, alpha=0.8, label="GT: unsound")
+    for cname in class_keys:
+        probs = [float((p.get("probabilities") or {}).get(cname, 0.0)) for p in preds]
+        ax1.plot(times, probs, linewidth=1.8, marker="o", markersize=3, label=f"P({cname})")
 
     ax1.set_ylim(-0.05, 1.05)
-    ax1.set_ylabel("P(unsound)")
-    ax1.set_title("Discontinuity Probability vs Ground Truth")
+    ax1.set_ylabel("Class Probability")
+    ax1.set_title("Multimodal Class Probabilities Over Sensor Time Range")
     ax1.grid(True, alpha=0.3)
     ax1.legend(fontsize=8, loc="best")
 
-    ax2.plot(times, w_sensor, label="Sensor Weight", linewidth=1.6)
-    ax2.plot(times, w_visual, label="LWIR Visual Weight", linewidth=1.6)
+    ax2.plot(times, w_sensor, label="Sensor Weight", linewidth=1.7)
+    ax2.plot(times, w_visual, label="Visual Weight", linewidth=1.7)
     ax2.set_ylim(-0.05, 1.05)
     ax2.set_xlabel("Timestamp (s)")
     ax2.set_ylabel("Modality Weight")
@@ -335,7 +321,7 @@ def _plot_runs_comparison(
         vals = [float(r[key]) if r[key] != "" else 0.0 for r in rows]
         ax1.bar(x + (idx - 1.5) * width, vals, width=width, label=label)
     ax1.set_xticks(x)
-    ax1.set_xticklabels(names, rotation=25, ha="right", fontsize=8)
+    ax1.set_xticklabels(names, rotation=20, ha="right", fontsize=8)
     ax1.set_ylim(0.0, 1.05)
     ax1.set_ylabel("Score")
     ax1.set_title("Test Metrics")
@@ -364,13 +350,8 @@ def _plot_runs_comparison(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Visualize training runs and inference results.")
-    parser.add_argument("--runs_dir", type=str, required=True, help="Root directory containing run subfolders.")
-    parser.add_argument(
-        "--out_dir",
-        type=str,
-        default=None,
-        help="Output directory for cross-run summary tables and comparison chart (default: <runs_dir>/plots).",
-    )
+    parser.add_argument("--runs_dir", type=str, required=True)
+    parser.add_argument("--out_dir", type=str, default=None)
     return parser.parse_args()
 
 
@@ -405,11 +386,10 @@ def main() -> None:
         test_metrics = summary.get("test_metrics") if isinstance(summary.get("test_metrics"), dict) else {}
         if test_metrics and test_metrics.get("confusion_matrix"):
             p_cm = plots_dir / "confusion_matrix.png"
-            _plot_confusion_matrix(run_name, test_metrics, ["sound", "unsound"], p_cm)
+            _plot_confusion_matrix(run_name, test_metrics, DEFAULT_CLASS_NAMES, p_cm)
             generated.append(p_cm)
 
-        infer_files = sorted(run_dir.glob("infer_range_*.json"))
-        for infer_path in infer_files:
+        for infer_path in sorted(run_dir.glob("infer_range_*.json")):
             infer_data = _load_json(infer_path)
             if isinstance(infer_data, dict) and infer_data.get("predictions"):
                 p_tl = plots_dir / "inference_timeline.png"

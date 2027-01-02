@@ -17,7 +17,7 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
 
     common_kwargs = dict(
         embed_dim=int(mcfg.get("embed_dim", 128)),
-        num_classes=int(mcfg.get("num_classes", 2)),
+        num_classes=int(mcfg.get("num_classes", 3)),
         dropout=float(mcfg.get("dropout", 0.15)),
         drop_path=float(mcfg.get("drop_path", 0.10)),
     )
@@ -30,8 +30,8 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
         )
     if name == "image_only":
         return ImageOnlyNet(
-            image_channels=int(mcfg.get("image_channels", 1)),
-            aux_image_channels=int(mcfg.get("aux_image_channels", 3)),
+            image_channels=int(mcfg.get("image_channels", 3)),
+            aux_image_channels=int(mcfg.get("aux_image_channels", 1)),
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
             visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
             pretrained_visual=bool(mcfg.get("pretrained_visual", False)),
@@ -41,8 +41,8 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
     if name == "dr_qgate_net":
         return DRQGateNet(
             sensor_channels=int(mcfg.get("sensor_channels", 3)),
-            image_channels=int(mcfg.get("image_channels", 1)),
-            aux_image_channels=int(mcfg.get("aux_image_channels", 3)),
+            image_channels=int(mcfg.get("image_channels", 3)),
+            aux_image_channels=int(mcfg.get("aux_image_channels", 1)),
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
             visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
             pretrained_visual=bool(mcfg.get("pretrained_visual", False)),

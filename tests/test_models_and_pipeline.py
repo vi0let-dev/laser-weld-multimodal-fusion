@@ -1,4 +1,4 @@
-"""Unit tests for high-res DR-QGateNet, unimodal baselines, orthogonality, dual-spectrum, and ONNX parity."""
+"""Unit tests for high-res Nonastreda DR-QGateNet, unimodal baselines, orthogonality, dual-spectrum, and ONNX parity."""
 
 from __future__ import annotations
 
@@ -16,14 +16,14 @@ from models.visual_encoder import ExtensibleVisualEncoder
 def _base_cfg(name: str = "dr_qgate_net", **model_overrides) -> dict:
     mcfg = {
         "name": name,
-        "num_classes": 2,
+        "num_classes": 3,
         "sensor_channels": 3,
-        "image_channels": 1,
+        "image_channels": 3,
         "image_size": 512,
         "visual_backbone": "custom_hr",
         "pretrained_visual": False,
         "visual_grid_size": 8,
-        "aux_image_channels": 3,
+        "aux_image_channels": 1,
         "use_dual_spectrum": False,
         "embed_dim": 128,
         "num_heads": 4,
@@ -53,12 +53,12 @@ def test_all_models_forward_and_backward(model_name: str) -> None:
         assert 500_000 <= params["total"] <= 4_000_000
 
     sensor = torch.randn(2, 3, 512)
-    image = torch.randn(2, 1, 512, 512)
+    image = torch.randn(2, 3, 512, 512)
     mask = torch.ones(2, 2)
-    targets = torch.tensor([0, 1], dtype=torch.long)
+    targets = torch.tensor([0, 2], dtype=torch.long)
 
     out = model(sensor=sensor, image=image, modality_mask=mask)
-    assert out["logits"].shape == (2, 2)
+    assert out["logits"].shape == (2, 3)
     assert out["modality_weights"].shape == (2, 2)
     assert torch.isfinite(out["logits"]).all()
 
@@ -73,13 +73,13 @@ def test_all_models_forward_and_backward(model_name: str) -> None:
 
 def test_high_res_1024_visual_encoder_shape() -> None:
     enc = ExtensibleVisualEncoder(
-        image_channels=1,
+        image_channels=3,
         embed_dim=128,
         grid_size=8,
         visual_backbone="custom_hr",
     ).eval()
     with torch.no_grad():
-        tokens = enc(torch.randn(1, 1, 1024, 1024))
+        tokens = enc(torch.randn(1, 3, 1024, 1024))
     assert tokens.shape == (1, 64, 128)
     assert torch.isfinite(tokens).all()
 
@@ -89,7 +89,7 @@ def test_frobenius_orthogonality_exact() -> None:
     assert isinstance(model, DRQGateNet)
     model.eval()
     sensor = torch.randn(2, 3, 512)
-    image = torch.randn(2, 1, 512, 512)
+    image = torch.randn(2, 3, 512, 512)
     mask = torch.ones(2, 2)
     with torch.no_grad():
         out = model(sensor, image, mask, return_debug=True)
@@ -108,7 +108,7 @@ def test_missing_modality_and_ema_update() -> None:
     assert isinstance(model, DRQGateNet)
     model.train()
     sensor = torch.randn(2, 3, 512)
-    image = torch.randn(2, 1, 512, 512)
+    image = torch.randn(2, 3, 512, 512)
 
     mask_no_img = torch.tensor([[1.0, 0.0]] * 2)
     out = model(sensor, torch.zeros_like(image), mask_no_img)
@@ -137,18 +137,18 @@ def test_dual_spectrum_pluggable_interface() -> None:
     model = build_model(_base_cfg("dr_qgate_net", use_dual_spectrum=True))
     model.eval()
     sensor = torch.randn(2, 3, 512)
-    ir = torch.randn(2, 1, 512, 512)
     rgb = torch.randn(2, 3, 512, 512)
+    aux_gray = torch.randn(2, 1, 512, 512)
     mask = torch.ones(2, 2)
 
     with torch.no_grad():
-        out_both = model(sensor, ir, mask, aux_image=rgb, aux_mask=torch.ones(2, 1))
-        out_ir_only = model(sensor, ir, mask, aux_image=rgb, aux_mask=torch.zeros(2, 1))
-        out_no_aux = model(sensor, ir, mask)
+        out_both = model(sensor, rgb, mask, aux_image=aux_gray, aux_mask=torch.ones(2, 1))
+        out_rgb_only = model(sensor, rgb, mask, aux_image=aux_gray, aux_mask=torch.zeros(2, 1))
+        out_no_aux = model(sensor, rgb, mask)
 
-    assert out_both["logits"].shape == (2, 2)
+    assert out_both["logits"].shape == (2, 3)
     assert torch.isfinite(out_both["logits"]).all()
-    assert torch.allclose(out_ir_only["logits"], out_no_aux["logits"], atol=1e-5)
+    assert torch.allclose(out_rgb_only["logits"], out_no_aux["logits"], atol=1e-5)
 
 
 def test_dr_qgate_net_onnx_export_and_parity(tmp_path: Path) -> None:
@@ -158,7 +158,7 @@ def test_dr_qgate_net_onnx_export_and_parity(tmp_path: Path) -> None:
         model=model,
         output_path=onnx_path,
         sensor_shape=(1, 3, 512),
-        image_shape=(1, 1, 512, 512),
+        image_shape=(1, 3, 512, 512),
         opset_version=17,
         tolerance=1e-4,
     )
@@ -166,4 +166,4 @@ def test_dr_qgate_net_onnx_export_and_parity(tmp_path: Path) -> None:
     assert onnx_path.exists()
     assert report["max_abs_diff_logits"] < 1e-4
     assert report["max_abs_diff_weights"] < 1e-4
-    assert report["max_abs_diff_missing_lwir"] < 1e-4
+    assert report["max_abs_diff_missing_visual"] < 1e-4
