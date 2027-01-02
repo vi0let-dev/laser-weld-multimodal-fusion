@@ -13,13 +13,14 @@ from models.visual_encoder import ExtensibleVisualEncoder
 
 
 class SensorOnlyNet(nn.Module):
-    """Unimodal force-sensor baseline (ignores image branch)."""
+    """Unimodal time-series sensor baseline (ignores image branch)."""
 
     def __init__(
         self,
-        sensor_channels: int = 3,
+        sensor_channels: int = 12,
+        window_samples: int = 64,
         embed_dim: int = 128,
-        num_classes: int = 3,
+        num_classes: int = 2,
         use_dual_scale: bool = True,
         dropout: float = 0.15,
         drop_path: float = 0.10,
@@ -27,6 +28,7 @@ class SensorOnlyNet(nn.Module):
         super().__init__()
         self.encoder = DualScaleModernConvEncoder(
             in_channels=sensor_channels,
+            window_samples=window_samples,
             embed_dim=embed_dim,
             use_dual_scale=use_dual_scale,
             dropout=dropout,
@@ -67,13 +69,13 @@ class ImageOnlyNet(nn.Module):
     def __init__(
         self,
         image_channels: int = 3,
-        aux_image_channels: int = 1,
+        aux_image_channels: int = 3,
         use_dual_spectrum: bool = False,
         visual_backbone: str = "custom_hr",
         pretrained_visual: bool = False,
         visual_grid_size: int = 8,
         embed_dim: int = 128,
-        num_classes: int = 3,
+        num_classes: int = 2,
         dropout: float = 0.15,
         drop_path: float = 0.10,
     ) -> None:

@@ -1,83 +1,98 @@
-"""Temporal cross-modal alignment index and query interface for Nonastreda.
+"""Temporal cross-modal alignment index and query interface for BotFails-Industrial.
 
-Maps high-resolution RGB tool/chip inspection images (``3100x1000`` / ``1024x1024``)
-to 1000 Hz 3-axis cutting force time-series windows (``sensors/{sample_id}.npy``),
-handling:
-- Configurable resizing/center-cropping and normalization for ``>=1K`` imagery.
-- Fast LRU/full in-memory caching of per-sample cutting force arrays.
-- Optional missing-visual degradation (``modality_mask=[1.0, 0.0]``).
-- Optional physical sensor-to-camera lag offset (``lag_offset_s``).
+Maps strided ``480x640`` RGB industrial camera frames (extensible to ``>=1K`` imagery)
+to synchronized 30 Hz 12-channel telemetry windows (6-DOF state + 6-DOF action) and
+exact per-frame binary anomaly labels (``0 = normal``, ``1 = anomaly``).
 """
 
 from __future__ import annotations
 
 import csv
 import json
-import re
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
 
 LABEL_TO_ID: Dict[str, int] = {
-    "sharp": 0,
-    "used": 1,
-    "dulled": 2,
+    "normal": 0,
+    "anomaly": 1,
 }
 ID_TO_LABEL: Dict[int, str] = {v: k for k, v in LABEL_TO_ID.items()}
 
-_SAMPLE_ID_RE = re.compile(r"^T(\d+)R(\d+)B(\d+)$", re.IGNORECASE)
-
 
 @dataclass
-class SampleRecord:
-    """Metadata for one indexed Nonastreda tool-blade inspection sample."""
+class EpisodeRecord:
+    """Metadata for one indexed BotFails industrial episode."""
 
-    sample_id: str
-    tool_id: str
-    run_id: str
-    blade_id: str
-    sensor_npy_path: str  # POSIX path relative to dataset_root
-    image_path: str       # POSIX path relative to dataset_root ("" if missing)
-    aux_image_path: str   # optional auxiliary image (e.g. work/*.png)
+    episode_id: str
+    task_name: str
+    episode_index: int
+    sensor_npy_path: str       # POSIX path relative to dataset_root
+    timestamps_npy_path: str   # POSIX path relative to dataset_root ("" if absent)
+    labels_npy_path: str       # POSIX path relative to dataset_root
+    frames_dir: str            # POSIX path relative to dataset_root ("" if missing)
+    aux_frames_dir: str        # optional auxiliary camera frames dir
+    frame_indices: List[int]
+    frame_timestamps_s: List[float]
+    frame_labels: List[int]
     duration_s: float
     sampling_rate_hz: float
     num_sensor_samples: int
-    label_name: str
+    sensor_channels: int
+    num_frames: int
+    num_anomaly_frames: int
+    has_visual: bool
+    has_anomaly: bool
+
+
+@dataclass
+class FrameEntry:
+    """Single indexed video frame paired with its binary label and relative paths."""
+
+    episode_id: str
+    task_name: str
+    frame_index: int
+    timestamp_s: float
+    image_path: str      # POSIX path relative to dataset_root ("" if missing)
+    aux_image_path: str  # POSIX path relative to dataset_root ("" if missing)
     label_id: int
+    label_name: str
     has_visual: bool
 
 
 @dataclass
 class AlignedSample:
-    """Cross-modal aligned query result for a single timestamp."""
+    """Cross-modal aligned query result for a single timestamp / video frame."""
 
-    sample_id: str
+    episode_id: str
     query_timestamp_s: float
-    sensor_window: np.ndarray  # shape (3, window_samples), float32
+    frame_index: int
+    sensor_window: np.ndarray  # shape (C, window_samples), float32
     sensor_window_start_s: float
     sensor_window_end_s: float
     valid_ratio: float
     modality_mask: np.ndarray  # shape (2,), [sensor_valid, visual_valid]
-    record: Optional[SampleRecord] = None
-    image: Optional[np.ndarray] = None  # shape (C, H, W), float32 if loaded
+    label_id: int
+    label_name: str
+    image_path: str = ""
+    image: Optional[np.ndarray] = None  # shape (C_img, H, W), float32 if loaded
 
 
 @dataclass
 class TimeRangeQueryResult:
-    """Cross-modal query result for a continuous time range ``[t_start, t_end]``."""
+    """Cross-modal query result for a continuous episode time range ``[t_start, t_end]``."""
 
-    sample_id: str
+    episode_id: str
     t_start: float
     t_end: float
-    step_s: float
-    record: SampleRecord
+    record: EpisodeRecord
     aligned_samples: List[AlignedSample]
     sensor_timestamps: Optional[np.ndarray] = None  # shape (N_slice,), float64
-    sensor_records: Optional[np.ndarray] = None     # shape (3, N_slice), float32
+    sensor_records: Optional[np.ndarray] = None     # shape (C, N_slice), float32
     modality_mask: np.ndarray = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -85,13 +100,6 @@ class TimeRangeQueryResult:
             self.modality_mask = np.array(
                 [1.0, 1.0 if self.record.has_visual else 0.0], dtype=np.float32
             )
-
-
-def _parse_sample_ids(sample_id: str) -> Tuple[str, str, str]:
-    m = _SAMPLE_ID_RE.match(sample_id.strip())
-    if m:
-        return f"T{int(m.group(1))}", f"R{int(m.group(2))}", f"B{int(m.group(3))}"
-    return sample_id.split("R")[0] if "R" in sample_id else sample_id, "R0", "B0"
 
 
 def _center_crop_square(im: Image.Image) -> Image.Image:
@@ -115,11 +123,11 @@ def load_visual_frame(
 ) -> np.ndarray:
     """Load an RGB or single-channel frame as ``float32`` tensor of shape ``(C, H, W)``.
 
-    Supports arbitrary ``>=1K`` input resolutions via configurable resize or
-    center-crop and three normalization modes:
+    Supports both ``480x640`` public frames and arbitrary ``>=1K`` self-collected
+    imagery via configurable resize or center-crop and three normalization modes:
     - ``"imagenet"``: ``[0, 1]`` scaling followed by ImageNet mean/std (default for RGB).
     - ``"zero_one"``: safe scaling into ``[0, 1]``.
-    - ``"zscore"`` (or ``"thermal_zscore"``): per-frame affine-invariant Z-score.
+    - ``"zscore"``: per-frame affine-invariant Z-score.
     """
     mode = str(resize_mode).strip().lower()
     nmode = str(norm_mode).strip().lower()
@@ -134,7 +142,7 @@ def load_visual_frame(
                 im = im.resize((ts, ts), resample=Image.Resampling.BILINEAR)
         if exp_ch == 3:
             im = im.convert("RGB")
-            arr = np.asarray(im, dtype=np.float32)  # (H, W, 3)
+            arr = np.asarray(im, dtype=np.float32)
         else:
             arr = np.asarray(im, dtype=np.float32)
             if arr.ndim == 3:
@@ -161,7 +169,6 @@ def load_visual_frame(
                 chw = np.where(std < 1e-8, 0.0, (arr64 - mean) / (std + eps)).astype(np.float32)
         return chw.astype(np.float32, copy=False)
 
-    # Single-channel path (e.g. auxiliary grayscale workpiece or thermal frame)
     if normalize:
         if nmode == "zero_one":
             min_v, max_v = float(arr.min()), float(arr.max())
@@ -185,14 +192,14 @@ def load_visual_frame(
     return arr[np.newaxis, :, :].astype(np.float32, copy=False)
 
 
-def _read_sensor_array(path: Path) -> np.ndarray:
-    """Load a ``(3, N)`` float32 sensor array from ``.npy`` or ``.csv``."""
+def _read_sensor_array(path: Path, expected_channels: int = 12) -> np.ndarray:
+    """Load a ``(C, N)`` float32 sensor array from ``.npy`` or ``.csv``."""
     if path.suffix.lower() == ".npy":
         arr = np.load(path)
-        if arr.ndim == 2 and arr.shape[0] != 3 and arr.shape[1] == 3:
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D sensor array in {path}, got shape {arr.shape}")
+        if arr.shape[0] != expected_channels and arr.shape[1] == expected_channels:
             arr = arr.T
-        if arr.ndim != 2 or arr.shape[0] != 3:
-            raise ValueError(f"Expected (3, N) sensor array in {path}, got {arr.shape}")
         return np.ascontiguousarray(arr, dtype=np.float32)
 
     rows: List[List[float]] = []
@@ -200,150 +207,175 @@ def _read_sensor_array(path: Path) -> np.ndarray:
         reader = csv.reader(fh)
         next(reader, None)
         for row in reader:
-            if len(row) >= 3:
-                rows.append([float(row[-3]), float(row[-2]), float(row[-1])])
+            if len(row) >= expected_channels:
+                rows.append([float(v) for v in row[-expected_channels:]])
     if not rows:
         raise ValueError(f"Empty sensor CSV: {path}")
     return np.asarray(rows, dtype=np.float32).T
 
 
 class TemporalCrossModalIndex:
-    """Cross-modal index mapping Nonastreda high-res images to 1 kHz force windows."""
+    """Cross-modal index mapping BotFails RGB frames to 30 Hz 12-channel telemetry windows."""
 
     def __init__(
         self,
         dataset_root: str | Path,
-        samples: Dict[str, SampleRecord],
-        window_samples: int = 512,
-        sensor_fs: float = 1000.0,
+        episodes: Dict[str, EpisodeRecord],
+        window_samples: int = 64,
+        sensor_fs: float = 30.0,
         lag_offset_s: float = 0.0,
-        visual_modality: str = "tool",
-        max_cached_samples: Optional[int] = None,
+        max_cached_episodes: Optional[int] = None,
     ) -> None:
         self.dataset_root = Path(dataset_root)
-        self.samples = dict(sorted(samples.items()))
+        self.episodes = dict(sorted(episodes.items()))
         self.window_samples = int(window_samples)
         self.sensor_fs = float(sensor_fs)
         self.lag_offset_s = float(lag_offset_s)
-        self.visual_modality = str(visual_modality)
-        self.max_cached_samples: Optional[int] = (
-            None if max_cached_samples is None else int(max_cached_samples)
+        self.max_cached_episodes: Optional[int] = (
+            None if max_cached_episodes is None else int(max_cached_episodes)
         )
         self._sensor_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._ts_cache: Dict[str, np.ndarray] = {}
 
     @classmethod
     def from_dataset_root(
         cls,
         dataset_root: str | Path,
-        window_samples: int = 512,
-        sensor_fs: float = 1000.0,
+        window_samples: int = 64,
+        sensor_fs: float = 30.0,
         lag_offset_s: float = 0.0,
-        visual_modality: str = "tool",
-        max_cached_samples: Optional[int] = None,
+        max_cached_episodes: Optional[int] = None,
     ) -> "TemporalCrossModalIndex":
-        """Scan extracted Nonastreda directory (``metadata.csv`` + ``sensors/``)."""
+        """Scan extracted BotFails episodes under ``dataset_root/extracted/*/meta.json``."""
         root = Path(dataset_root)
-        meta_path = root / "metadata.csv"
-        sensors_dir = root / "sensors"
-        if not meta_path.is_file():
-            raise FileNotFoundError(f"Missing metadata.csv at: {meta_path}")
-        if not sensors_dir.is_dir():
-            raise FileNotFoundError(f"Missing extracted sensors directory: {sensors_dir}")
+        extracted_root = root / "extracted"
+        if not extracted_root.is_dir():
+            raise FileNotFoundError(f"Missing extracted episodes directory: {extracted_root}")
 
-        modality = str(visual_modality).strip().lower()
-        img_col = "chip_file_name" if modality == "chip" else "tool_file_name"
+        episodes: Dict[str, EpisodeRecord] = {}
+        for meta_path in sorted(extracted_root.glob("*/meta.json")):
+            ep_dir = meta_path.parent
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            ep_id = str(meta["episode_id"])
+            sensor_path = ep_dir / "sensor.npy"
+            labels_path = ep_dir / "labels.npy"
+            ts_path = ep_dir / "timestamps.npy"
+            if not sensor_path.is_file() or not labels_path.is_file():
+                continue
 
-        samples: Dict[str, SampleRecord] = {}
-        with meta_path.open("r", encoding="utf-8", newline="") as fh:
-            reader = csv.DictReader(fh)
-            for row in reader:
-                sample_id = (row.get("sample_id") or "").strip()
-                if not sample_id:
-                    continue
-                label_name = (row.get("image_label") or "").strip().lower()
-                if label_name not in LABEL_TO_ID:
-                    continue
-                label_id = LABEL_TO_ID[label_name]
+            exp_ch = int(meta.get("sensor_channels", 12))
+            sensor = _read_sensor_array(sensor_path, expected_channels=exp_ch)
+            labels = np.load(labels_path).astype(np.int64)
+            n_samples = min(int(sensor.shape[1]), int(labels.shape[0]))
+            fps = float(meta.get("fps", sensor_fs))
+            if ts_path.is_file():
+                timestamps = np.load(ts_path).astype(np.float64)[:n_samples]
+            else:
+                timestamps = np.arange(n_samples, dtype=np.float64) / max(fps, 1e-6)
+            duration_s = float(timestamps[-1] - timestamps[0]) if n_samples > 1 else 0.0
 
-                npy_path = sensors_dir / f"{sample_id}.npy"
-                csv_path = sensors_dir / f"{sample_id}.csv"
-                if npy_path.is_file():
-                    s_file = npy_path
-                elif csv_path.is_file():
-                    s_file = csv_path
-                else:
-                    continue
+            frames_dir = ep_dir / "frames"
+            aux_dir = ep_dir / "aux_frames"
+            stride = max(1, int(meta.get("frame_stride", 6)))
 
-                arr = _read_sensor_array(s_file)
-                n_samples = int(arr.shape[1])
-                duration_s = float((n_samples - 1) / sensor_fs) if n_samples > 1 else 0.0
+            raw_indices = [int(i) for i in meta.get("frame_indices", []) if 0 <= int(i) < n_samples]
+            if frames_dir.is_dir():
+                valid_indices = [i for i in raw_indices if (frames_dir / f"frame_{i:06d}.jpg").is_file()]
+            else:
+                valid_indices = []
 
-                rel_img = (row.get(img_col) or "").strip()
-                has_visual = bool(rel_img) and (root / rel_img).is_file()
-                if not has_visual:
-                    rel_img = ""
+            has_visual = len(valid_indices) > 0
+            if not has_visual:
+                # Preserve sensor-only sampled timestamps for missing-visual degradation testing
+                valid_indices = list(range(0, n_samples, stride))
 
-                rel_aux = (row.get("work_file_name") or "").strip()
-                if not (rel_aux and (root / rel_aux).is_file()):
-                    rel_aux = ""
+            frame_ts = [float(timestamps[i]) for i in valid_indices]
+            frame_lbls = [1 if int(labels[i]) > 0 else 0 for i in valid_indices]
+            n_anom = int(sum(frame_lbls))
 
-                tool_id, run_id, blade_id = _parse_sample_ids(sample_id)
-                samples[sample_id] = SampleRecord(
-                    sample_id=sample_id,
-                    tool_id=tool_id,
-                    run_id=run_id,
-                    blade_id=blade_id,
-                    sensor_npy_path=s_file.relative_to(root).as_posix(),
-                    image_path=rel_img,
-                    aux_image_path=rel_aux,
-                    duration_s=duration_s,
-                    sampling_rate_hz=float(sensor_fs),
-                    num_sensor_samples=n_samples,
-                    label_name=label_name,
-                    label_id=label_id,
-                    has_visual=has_visual,
-                )
+            episodes[ep_id] = EpisodeRecord(
+                episode_id=ep_id,
+                task_name=str(meta.get("task_name", "unknown")),
+                episode_index=int(meta.get("episode_index", 0)),
+                sensor_npy_path=sensor_path.relative_to(root).as_posix(),
+                timestamps_npy_path=ts_path.relative_to(root).as_posix() if ts_path.is_file() else "",
+                labels_npy_path=labels_path.relative_to(root).as_posix(),
+                frames_dir=frames_dir.relative_to(root).as_posix() if has_visual else "",
+                aux_frames_dir=aux_dir.relative_to(root).as_posix() if aux_dir.is_dir() else "",
+                frame_indices=valid_indices,
+                frame_timestamps_s=frame_ts,
+                frame_labels=frame_lbls,
+                duration_s=duration_s,
+                sampling_rate_hz=fps,
+                num_sensor_samples=n_samples,
+                sensor_channels=int(sensor.shape[0]),
+                num_frames=len(valid_indices),
+                num_anomaly_frames=n_anom,
+                has_visual=has_visual,
+                has_anomaly=n_anom > 0,
+            )
 
         return cls(
             dataset_root=root,
-            samples=samples,
+            episodes=episodes,
             window_samples=window_samples,
             sensor_fs=sensor_fs,
             lag_offset_s=lag_offset_s,
-            visual_modality=modality,
-            max_cached_samples=max_cached_samples,
+            max_cached_episodes=max_cached_episodes,
         )
 
-    def _get_sensor_series(self, sample_id: str) -> np.ndarray:
-        if sample_id not in self.samples:
-            raise KeyError(f"Unknown sample_id: {sample_id}")
-        if sample_id in self._sensor_cache:
-            self._sensor_cache.move_to_end(sample_id)
-            return self._sensor_cache[sample_id]
-        abs_path = self.dataset_root / self.samples[sample_id].sensor_npy_path
-        arr = _read_sensor_array(abs_path)
-        self._sensor_cache[sample_id] = arr
-        if self.max_cached_samples is not None and len(self._sensor_cache) > self.max_cached_samples:
-            self._sensor_cache.popitem(last=False)
-        return arr
+    def _get_episode_arrays(self, episode_id: str) -> Tuple[np.ndarray, np.ndarray]:
+        if episode_id not in self.episodes:
+            raise KeyError(f"Unknown episode_id: {episode_id}")
+        if episode_id in self._sensor_cache:
+            self._sensor_cache.move_to_end(episode_id)
+            return self._sensor_cache[episode_id], self._ts_cache[episode_id]
+
+        rec = self.episodes[episode_id]
+        sensor = _read_sensor_array(
+            self.dataset_root / rec.sensor_npy_path,
+            expected_channels=rec.sensor_channels,
+        )
+        if rec.timestamps_npy_path:
+            ts = np.load(self.dataset_root / rec.timestamps_npy_path).astype(np.float64)
+        else:
+            ts = np.arange(sensor.shape[1], dtype=np.float64) / max(rec.sampling_rate_hz, 1e-6)
+        n = min(sensor.shape[1], ts.shape[0])
+        sensor = sensor[:, :n]
+        ts = ts[:n]
+
+        self._sensor_cache[episode_id] = sensor
+        self._ts_cache[episode_id] = ts
+        if self.max_cached_episodes is not None and len(self._sensor_cache) > self.max_cached_episodes:
+            evicted, _ = self._sensor_cache.popitem(last=False)
+            self._ts_cache.pop(evicted, None)
+        return sensor, ts
 
     def get_sensor_window(
         self,
-        sample_id: str,
+        episode_id: str,
         center_t_s: float,
         window_samples: Optional[int] = None,
         lag_offset_s: Optional[float] = None,
     ) -> Tuple[np.ndarray, float, float, float]:
-        """Extract edge-padded ``(3, window_samples)`` force window centered at ``center_t_s``."""
-        forces = self._get_sensor_series(sample_id)
-        fs = self.samples[sample_id].sampling_rate_hz
+        """Extract edge-padded ``(C, window_samples)`` telemetry window centered at ``center_t_s``."""
+        sensor, ts = self._get_episode_arrays(episode_id)
         w = int(self.window_samples if window_samples is None else window_samples)
         lag = self.lag_offset_s if lag_offset_s is None else float(lag_offset_s)
-        n = int(forces.shape[1])
+        n = int(sensor.shape[1])
 
         t_target = float(center_t_s) + lag
-        idx_center = int(round(t_target * fs))
-        idx_center = max(0, min(n - 1, idx_center))
+        idx_right = int(np.searchsorted(ts, t_target, side="left"))
+        if idx_right <= 0:
+            idx_center = 0
+        elif idx_right >= n:
+            idx_center = n - 1
+        else:
+            idx_center = (
+                idx_right - 1
+                if abs(ts[idx_right - 1] - t_target) <= abs(ts[idx_right] - t_target)
+                else idx_right
+            )
 
         half_left = w // 2
         half_right = w - half_left
@@ -357,32 +389,63 @@ class TemporalCrossModalIndex:
 
         if valid_end <= valid_start:
             edge_idx = 0 if idx_center == 0 else n - 1
-            win = np.repeat(forces[:, edge_idx : edge_idx + 1], w, axis=1)
-            t_edge = float(edge_idx / fs)
+            win = np.repeat(sensor[:, edge_idx : edge_idx + 1], w, axis=1)
+            t_edge = float(ts[edge_idx])
             return win.astype(np.float32), t_edge, t_edge, 0.0
 
-        sl = forces[:, valid_start:valid_end]
+        sl = sensor[:, valid_start:valid_end]
         if pad_left > 0 or pad_right > 0:
             sl = np.pad(sl, ((0, 0), (pad_left, pad_right)), mode="edge")
 
         valid_ratio = float((valid_end - valid_start) / w)
         return (
             sl.astype(np.float32, copy=False),
-            float(valid_start / fs),
-            float((valid_end - 1) / fs),
+            float(ts[valid_start]),
+            float(ts[valid_end - 1]),
             valid_ratio,
         )
 
     def resolve_path(self, rel_path: str) -> Path:
         return self.dataset_root / rel_path
 
-    def all_records(self, sample_ids: Optional[List[str]] = None) -> List[SampleRecord]:
-        targets = sorted(self.samples.keys()) if sample_ids is None else list(sample_ids)
-        return [self.samples[sid] for sid in targets if sid in self.samples]
+    def all_frame_entries(self, episode_ids: Optional[Sequence[str]] = None) -> List[FrameEntry]:
+        """Expand selected episodes into ordered per-frame entries."""
+        targets = sorted(self.episodes.keys()) if episode_ids is None else list(episode_ids)
+        entries: List[FrameEntry] = []
+        for eid in targets:
+            if eid not in self.episodes:
+                continue
+            rec = self.episodes[eid]
+            for f_idx, t_s, lbl in zip(rec.frame_indices, rec.frame_timestamps_s, rec.frame_labels):
+                rel_img = f"{rec.frames_dir}/frame_{f_idx:06d}.jpg" if rec.has_visual and rec.frames_dir else ""
+                rel_aux = (
+                    f"{rec.aux_frames_dir}/frame_{f_idx:06d}.jpg"
+                    if rec.aux_frames_dir
+                    else ""
+                )
+                entries.append(
+                    FrameEntry(
+                        episode_id=rec.episode_id,
+                        task_name=rec.task_name,
+                        frame_index=int(f_idx),
+                        timestamp_s=float(t_s),
+                        image_path=rel_img,
+                        aux_image_path=rel_aux,
+                        label_id=int(lbl),
+                        label_name=ID_TO_LABEL[int(lbl)],
+                        has_visual=rec.has_visual,
+                    )
+                )
+        return entries
+
+    def _nearest_frame_pos(self, rec: EpisodeRecord, timestamp_s: float) -> int:
+        ts_arr = np.asarray(rec.frame_timestamps_s, dtype=np.float64)
+        idx = int(np.argmin(np.abs(ts_arr - float(timestamp_s))))
+        return idx
 
     def query_at_timestamp(
         self,
-        sample_id: str,
+        episode_id: str,
         timestamp_s: float,
         load_image: bool = False,
         drop_image: bool = False,
@@ -394,23 +457,29 @@ class TemporalCrossModalIndex:
         expected_channels: int = 3,
         norm_mode: str = "imagenet",
     ) -> AlignedSample:
-        """Query the cutting-force window and paired high-res image at ``timestamp_s``."""
-        if sample_id not in self.samples:
-            raise KeyError(f"Unknown sample_id: {sample_id}")
-        rec = self.samples[sample_id]
+        """Query the telemetry window and nearest extracted RGB frame at ``timestamp_s``."""
+        if episode_id not in self.episodes:
+            raise KeyError(f"Unknown episode_id: {episode_id}")
+        rec = self.episodes[episode_id]
+        pos = self._nearest_frame_pos(rec, timestamp_s)
+        f_idx = int(rec.frame_indices[pos])
+        f_lbl = int(rec.frame_labels[pos])
+
         win, win_s, win_e, valid_ratio = self.get_sensor_window(
-            sample_id,
+            episode_id,
             center_t_s=timestamp_s,
             window_samples=window_samples,
             lag_offset_s=lag_offset_s,
         )
 
-        has_vis = rec.has_visual and (not drop_image) and bool(rec.image_path)
+        rel_img = f"{rec.frames_dir}/frame_{f_idx:06d}.jpg" if rec.has_visual and rec.frames_dir else ""
+        has_vis = bool(rel_img) and (not drop_image) and self.resolve_path(rel_img).is_file()
         mask = np.array([1.0, 1.0 if has_vis else 0.0], dtype=np.float32)
+
         img_arr = None
         if has_vis and load_image:
             img_arr = load_visual_frame(
-                self.resolve_path(rec.image_path),
+                self.resolve_path(rel_img),
                 normalize=normalize_image,
                 target_size=target_size,
                 resize_mode=resize_mode,
@@ -419,23 +488,26 @@ class TemporalCrossModalIndex:
             )
 
         return AlignedSample(
-            sample_id=sample_id,
+            episode_id=episode_id,
             query_timestamp_s=float(timestamp_s),
+            frame_index=f_idx,
             sensor_window=win,
             sensor_window_start_s=win_s,
             sensor_window_end_s=win_e,
             valid_ratio=valid_ratio,
             modality_mask=mask,
-            record=rec,
+            label_id=f_lbl,
+            label_name=ID_TO_LABEL[f_lbl],
+            image_path=rel_img if has_vis else "",
             image=img_arr,
         )
 
     def query_by_time_range(
         self,
-        sample_id: str,
+        episode_id: str,
         t_start: float,
         t_end: float,
-        step_s: float = 0.5,
+        step_s: Optional[float] = None,
         include_sensor_records: bool = True,
         load_images: bool = False,
         drop_image: bool = False,
@@ -447,96 +519,91 @@ class TemporalCrossModalIndex:
         expected_channels: int = 3,
         norm_mode: str = "imagenet",
     ) -> TimeRangeQueryResult:
-        """Query aligned force windows and paired high-res image across ``[t_start, t_end]``."""
-        if sample_id not in self.samples:
-            raise KeyError(f"Unknown sample_id: {sample_id}")
+        """Query aligned frames and telemetry windows inside ``[t_start, t_end]``."""
+        if episode_id not in self.episodes:
+            raise KeyError(f"Unknown episode_id: {episode_id}")
         if t_end < t_start:
             raise ValueError(f"t_end ({t_end}) must be >= t_start ({t_start})")
-        if step_s <= 0.0:
-            raise ValueError(f"step_s must be > 0, got {step_s}")
 
-        rec = self.samples[sample_id]
+        rec = self.episodes[episode_id]
         t_start_c = max(0.0, float(t_start))
         t_end_c = min(rec.duration_s, float(t_end))
-        query_times = np.arange(t_start_c, t_end_c + 1e-9, float(step_s), dtype=np.float64)
-        if query_times.size == 0:
-            query_times = np.array([t_start_c], dtype=np.float64)
 
-        has_vis = rec.has_visual and (not drop_image) and bool(rec.image_path)
-        cached_img = None
-        if has_vis and load_images:
-            cached_img = load_visual_frame(
-                self.resolve_path(rec.image_path),
-                normalize=normalize_image,
+        selected_positions: List[int] = []
+        if step_s is not None and step_s > 0.0:
+            q_times = np.arange(t_start_c, t_end_c + 1e-9, float(step_s), dtype=np.float64)
+            seen = set()
+            for qt in q_times:
+                pos = self._nearest_frame_pos(rec, float(qt))
+                if pos not in seen:
+                    seen.add(pos)
+                    selected_positions.append(pos)
+        else:
+            for pos, ft in enumerate(rec.frame_timestamps_s):
+                if t_start_c - 1e-6 <= ft <= t_end_c + 1e-6:
+                    selected_positions.append(pos)
+
+        aligned: List[AlignedSample] = []
+        for pos in selected_positions:
+            ft = float(rec.frame_timestamps_s[pos])
+            sample = self.query_at_timestamp(
+                episode_id=episode_id,
+                timestamp_s=ft,
+                load_image=load_images,
+                drop_image=drop_image,
+                window_samples=window_samples,
+                lag_offset_s=lag_offset_s,
+                normalize_image=normalize_image,
                 target_size=target_size,
                 resize_mode=resize_mode,
                 expected_channels=expected_channels,
                 norm_mode=norm_mode,
             )
-
-        aligned: List[AlignedSample] = []
-        mask = np.array([1.0, 1.0 if has_vis else 0.0], dtype=np.float32)
-        for ts in query_times:
-            win, win_s, win_e, valid_ratio = self.get_sensor_window(
-                sample_id,
-                center_t_s=float(ts),
-                window_samples=window_samples,
-                lag_offset_s=lag_offset_s,
-            )
-            aligned.append(
-                AlignedSample(
-                    sample_id=sample_id,
-                    query_timestamp_s=float(ts),
-                    sensor_window=win,
-                    sensor_window_start_s=win_s,
-                    sensor_window_end_s=win_e,
-                    valid_ratio=valid_ratio,
-                    modality_mask=mask.copy(),
-                    record=rec,
-                    image=cached_img,
-                )
-            )
+            aligned.append(sample)
 
         sensor_ts = None
         sensor_slice = None
         if include_sensor_records:
-            forces = self._get_sensor_series(sample_id)
-            fs = rec.sampling_rate_hz
-            s_lo = max(0, int(np.floor(t_start_c * fs)))
-            s_hi = min(forces.shape[1], int(np.ceil(t_end_c * fs)) + 1)
-            sensor_ts = np.arange(s_lo, s_hi, dtype=np.float64) / fs
-            sensor_slice = forces[:, s_lo:s_hi].copy()
+            sensor, ts = self._get_episode_arrays(episode_id)
+            mask_t = (ts >= t_start_c - 1e-6) & (ts <= t_end_c + 1e-6)
+            sensor_ts = ts[mask_t].copy()
+            sensor_slice = sensor[:, mask_t].copy()
 
+        has_vis = rec.has_visual and (not drop_image)
         return TimeRangeQueryResult(
-            sample_id=sample_id,
+            episode_id=episode_id,
             t_start=t_start_c,
             t_end=t_end_c,
-            step_s=float(step_s),
             record=rec,
             aligned_samples=aligned,
             sensor_timestamps=sensor_ts,
             sensor_records=sensor_slice,
-            modality_mask=mask,
+            modality_mask=np.array([1.0, 1.0 if has_vis else 0.0], dtype=np.float32),
         )
 
     def summary(self) -> Dict[str, object]:
         """Return compact summary statistics for logging and verification."""
-        label_counts: Dict[str, int] = {}
-        tools = set()
-        missing_visual = []
-        for rec in self.samples.values():
-            tools.add(rec.tool_id)
-            label_counts[rec.label_name] = label_counts.get(rec.label_name, 0) + 1
+        task_counts: Dict[str, int] = {}
+        total_frames = 0
+        total_anomaly = 0
+        missing_visual: List[str] = []
+        for rec in self.episodes.values():
+            task_counts[rec.task_name] = task_counts.get(rec.task_name, 0) + 1
+            total_frames += rec.num_frames
+            total_anomaly += rec.num_anomaly_frames
             if not rec.has_visual:
-                missing_visual.append(rec.sample_id)
+                missing_visual.append(rec.episode_id)
         return {
-            "dataset": "hubtru/nonastreda",
-            "visual_modality": self.visual_modality,
-            "num_samples": len(self.samples),
-            "num_tools": len(tools),
-            "tool_ids": sorted(tools),
-            "missing_visual_samples": missing_visual,
-            "label_counts": label_counts,
+            "dataset": "kantine/BotFails (industrial)",
+            "num_episodes": len(self.episodes),
+            "tasks": dict(sorted(task_counts.items())),
+            "total_frames": total_frames,
+            "label_counts": {
+                "normal": total_frames - total_anomaly,
+                "anomaly": total_anomaly,
+            },
+            "anomaly_ratio": round(total_anomaly / max(total_frames, 1), 4),
+            "missing_visual_episodes": missing_visual,
             "window_samples": self.window_samples,
             "sensor_fs": self.sensor_fs,
             "lag_offset_s": self.lag_offset_s,
@@ -547,13 +614,12 @@ class TemporalCrossModalIndex:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "version": 2,
-            "dataset": "hubtru/nonastreda",
-            "visual_modality": self.visual_modality,
+            "version": 3,
+            "dataset": "kantine/BotFails",
             "window_samples": self.window_samples,
             "sensor_fs": self.sensor_fs,
             "lag_offset_s": self.lag_offset_s,
-            "samples": {sid: asdict(rec) for sid, rec in self.samples.items()},
+            "episodes": {eid: asdict(rec) for eid, rec in self.episodes.items()},
         }
         with out_path.open("w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, ensure_ascii=False)
@@ -563,18 +629,17 @@ class TemporalCrossModalIndex:
         cls,
         path: str | Path,
         dataset_root: str | Path,
-        max_cached_samples: Optional[int] = None,
+        max_cached_episodes: Optional[int] = None,
     ) -> "TemporalCrossModalIndex":
         """Restore index from JSON cache with a specified ``dataset_root``."""
         with Path(path).open("r", encoding="utf-8") as fh:
             payload = json.load(fh)
-        samples = {sid: SampleRecord(**sd) for sid, sd in payload["samples"].items()}
+        episodes = {eid: EpisodeRecord(**ed) for eid, ed in payload["episodes"].items()}
         return cls(
             dataset_root=dataset_root,
-            samples=samples,
+            episodes=episodes,
             window_samples=int(payload["window_samples"]),
             sensor_fs=float(payload["sensor_fs"]),
             lag_offset_s=float(payload.get("lag_offset_s", 0.0)),
-            visual_modality=str(payload.get("visual_modality", "tool")),
-            max_cached_samples=max_cached_samples,
+            max_cached_episodes=max_cached_episodes,
         )

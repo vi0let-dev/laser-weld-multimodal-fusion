@@ -13,8 +13,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import yaml
 
-DEFAULT_CLASS_NAMES = ["sharp", "used", "dulled"]
+DEFAULT_CLASS_NAMES = ["normal", "anomaly"]
 
 
 def _load_json(path: Path) -> Optional[Any]:
@@ -26,6 +27,22 @@ def _load_json(path: Path) -> Optional[Any]:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"[visualize] Warning: failed to read {path}: {exc}")
         return None
+
+
+def _resolve_label_names(run_dir: Path, summary: Dict[str, Any]) -> List[str]:
+    names = summary.get("label_names")
+    if isinstance(names, list) and names:
+        return [str(x) for x in names]
+    cfg_path = run_dir / "resolved_config.yaml"
+    if cfg_path.is_file():
+        try:
+            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            cfg_names = cfg.get("train", {}).get("label_names")
+            if isinstance(cfg_names, list) and cfg_names:
+                return [str(x) for x in cfg_names]
+        except (OSError, yaml.YAMLError):
+            pass
+    return list(DEFAULT_CLASS_NAMES)
 
 
 def _discover_runs(runs_dir: Path) -> List[Path]:
@@ -198,13 +215,29 @@ def _plot_confusion_matrix(
     plt.close(fig)
 
 
+def _find_contiguous_spans(times: List[float], flags: List[bool]) -> List[tuple[float, float]]:
+    spans: List[tuple[float, float]] = []
+    in_span = False
+    start = 0.0
+    for i, flag in enumerate(flags):
+        if flag and not in_span:
+            in_span = True
+            start = times[i]
+        elif not flag and in_span:
+            in_span = False
+            spans.append((start, times[i - 1]))
+    if in_span and times:
+        spans.append((start, times[-1]))
+    return spans
+
+
 def _plot_inference_timeline(run_name: str, infer_data: Dict[str, Any], out_path: Path) -> None:
     preds = infer_data.get("predictions") or []
     if not preds:
         return
     times = [float(p.get("timestamp_s", 0.0)) for p in preds]
     class_keys = list((preds[0].get("probabilities") or {}).keys()) or list(DEFAULT_CLASS_NAMES)
-    gt_label = str(preds[0].get("gt_label") or "")
+    is_binary_anomaly = "anomaly" in class_keys
 
     w_sensor = []
     w_visual = []
@@ -213,22 +246,40 @@ def _plot_inference_timeline(run_name: str, infer_data: Dict[str, Any], out_path
         w_sensor.append(float(mw[0]) if len(mw) > 0 else np.nan)
         w_visual.append(float(mw[1]) if len(mw) > 1 else np.nan)
 
-    entity_id = infer_data.get("sample_id") or "sample"
+    entity_id = infer_data.get("episode_id") or "episode"
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10.5, 6.4), dpi=150, sharex=True)
-    title_suffix = f" (GT: {gt_label})" if gt_label else ""
     fig.suptitle(
-        f"Inference Timeline ({entity_id}{title_suffix}) — {run_name}",
+        f"Inference Timeline ({entity_id}) — {run_name}",
         fontsize=12,
         fontweight="bold",
     )
 
-    for cname in class_keys:
-        probs = [float((p.get("probabilities") or {}).get(cname, 0.0)) for p in preds]
-        ax1.plot(times, probs, linewidth=1.8, marker="o", markersize=3, label=f"P({cname})")
+    if is_binary_anomaly:
+        p_anom = [float((p.get("probabilities") or {}).get("anomaly", 0.0)) for p in preds]
+        gt_flags = [str(p.get("gt_label") or "").lower() == "anomaly" for p in preds]
+        spans = _find_contiguous_spans(times, gt_flags)
+        for s_idx, (s_lo, s_hi) in enumerate(spans):
+            if s_hi <= s_lo:
+                s_hi = s_lo + 0.1
+            ax1.axvspan(
+                s_lo,
+                s_hi,
+                color="tab:red",
+                alpha=0.18,
+                label="GT Anomaly Span" if s_idx == 0 else None,
+            )
+        ax1.plot(times, p_anom, color="tab:blue", linewidth=1.9, marker="o", markersize=2.8, label="P(anomaly)")
+        ax1.axhline(0.5, color="tab:gray", linestyle="--", linewidth=1.1, label="Threshold = 0.5")
+        ax1.set_ylabel("Anomaly Probability")
+        ax1.set_title("Per-Frame Anomaly Probability vs. Ground-Truth Anomaly Spans")
+    else:
+        for cname in class_keys:
+            probs = [float((p.get("probabilities") or {}).get(cname, 0.0)) for p in preds]
+            ax1.plot(times, probs, linewidth=1.8, marker="o", markersize=3, label=f"P({cname})")
+        ax1.set_ylabel("Class Probability")
+        ax1.set_title("Multimodal Class Probabilities Over Episode Time Range")
 
     ax1.set_ylim(-0.05, 1.05)
-    ax1.set_ylabel("Class Probability")
-    ax1.set_title("Multimodal Class Probabilities Over Sensor Time Range")
     ax1.grid(True, alpha=0.3)
     ax1.legend(fontsize=8, loc="best")
 
@@ -376,6 +427,7 @@ def main() -> None:
         summary = _load_json(run_dir / "summary.json") or {}
         if not isinstance(summary, dict):
             summary = {}
+        label_names = _resolve_label_names(run_dir, summary)
 
         if isinstance(history, list) and history:
             histories[run_name] = history
@@ -386,7 +438,7 @@ def main() -> None:
         test_metrics = summary.get("test_metrics") if isinstance(summary.get("test_metrics"), dict) else {}
         if test_metrics and test_metrics.get("confusion_matrix"):
             p_cm = plots_dir / "confusion_matrix.png"
-            _plot_confusion_matrix(run_name, test_metrics, DEFAULT_CLASS_NAMES, p_cm)
+            _plot_confusion_matrix(run_name, test_metrics, label_names, p_cm)
             generated.append(p_cm)
 
         for infer_path in sorted(run_dir.glob("infer_range_*.json")):

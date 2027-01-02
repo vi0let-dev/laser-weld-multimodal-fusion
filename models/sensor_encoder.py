@@ -80,20 +80,21 @@ class ModernConv1DBlock(nn.Module):
 
 
 class DualScaleModernConvEncoder(nn.Module):
-    """Dual-scale 1D sensor encoder mapping ``(B, 3, 512) -> (B, 16, D)``.
+    """Dual-scale 1D sensor encoder mapping ``(B, C, T) -> (B, num_tokens, D)``.
 
-    - **Macro-Trend branch**: ``AvgPool1d(4)`` -> ``Patch Conv1d(k=8, s=8)`` ->
-      2x ``ModernConv1DBlock``. Preserves low-frequency force magnitude drift.
+    - **Macro-Trend branch**: ``AvgPool1d(macro_pool_k)`` -> ``Patch Conv1d(k=macro_patch, s=macro_patch)`` ->
+      2x ``ModernConv1DBlock``. Preserves low-frequency state/trend drift.
     - **Micro-Dynamic branch**: window-centered ``x - mean_t(x)`` ->
-      ``Patch Conv1d(k=32, s=32)`` -> 2x ``ModernConv1DBlock``. Captures high-frequency
-      oscillations and transient cutting force fluctuations.
-    - Also accepts an optional explicit ``x_hf`` tensor for future dual-rate
+      ``Patch Conv1d(k=micro_patch, s=micro_patch)`` -> 2x ``ModernConv1DBlock``. Captures high-frequency
+      oscillations and transient control/sensor fluctuations.
+    - Also accepts an optional explicit ``sensor_hf`` tensor for future dual-rate
       (low-rate + high-rate) sensor datasets.
     """
 
     def __init__(
         self,
-        in_channels: int = 3,
+        in_channels: int = 12,
+        window_samples: int = 64,
         embed_dim: int = 128,
         num_tokens: int = 16,
         use_dual_scale: bool = True,
@@ -102,14 +103,20 @@ class DualScaleModernConvEncoder(nn.Module):
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
+        self.window_samples = int(window_samples)
         self.embed_dim = int(embed_dim)
         self.num_tokens = int(num_tokens)
         self.use_dual_scale = bool(use_dual_scale)
 
+        patch = max(1, self.window_samples // self.num_tokens)
+        macro_pool_k = min(4, max(1, patch // 2)) if patch >= 2 else 1
+        macro_patch = max(1, patch // macro_pool_k)
+        micro_patch = patch
+
         if self.use_dual_scale:
-            self.macro_pool = nn.AvgPool1d(kernel_size=4, stride=4)
+            self.macro_pool = nn.AvgPool1d(kernel_size=macro_pool_k, stride=macro_pool_k)
             self.macro_stem = nn.Sequential(
-                nn.Conv1d(in_channels, embed_dim, kernel_size=8, stride=8),
+                nn.Conv1d(in_channels, embed_dim, kernel_size=macro_patch, stride=macro_patch),
                 nn.BatchNorm1d(embed_dim),
                 nn.GELU(),
             )
@@ -119,7 +126,7 @@ class DualScaleModernConvEncoder(nn.Module):
             )
 
             self.micro_stem = nn.Sequential(
-                nn.Conv1d(in_channels, embed_dim, kernel_size=32, stride=32),
+                nn.Conv1d(in_channels, embed_dim, kernel_size=micro_patch, stride=micro_patch),
                 nn.BatchNorm1d(embed_dim),
                 nn.GELU(),
             )
@@ -134,7 +141,7 @@ class DualScaleModernConvEncoder(nn.Module):
             )
         else:
             self.single_stem = nn.Sequential(
-                nn.Conv1d(in_channels, embed_dim, kernel_size=32, stride=32),
+                nn.Conv1d(in_channels, embed_dim, kernel_size=micro_patch, stride=micro_patch),
                 nn.BatchNorm1d(embed_dim),
                 nn.GELU(),
             )

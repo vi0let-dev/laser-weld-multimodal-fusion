@@ -30,10 +30,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index_cache", type=str, default=None)
     parser.add_argument("--device", type=str, default=None, choices=["auto", "cuda", "cpu"])
     parser.add_argument("--mode", type=str, default="range", choices=["range", "single"])
-    parser.add_argument("--sample_id", type=str, default=None)
+    parser.add_argument("--episode_id", type=str, default=None)
+    parser.add_argument("--sample_id", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--t_start", type=float, default=None)
     parser.add_argument("--t_end", type=float, default=None)
-    parser.add_argument("--step_s", type=float, default=0.5)
+    parser.add_argument("--step_s", type=float, default=None)
     parser.add_argument("--timestamp", type=float, default=None)
     parser.add_argument("--sensor_file", type=str, default=None)
     parser.add_argument("--image_path", type=str, default=None)
@@ -60,7 +61,7 @@ def _load_model_and_scaler(
     )
     label_names = list(
         ckpt.get("label_names")
-        or cfg.get("train", {}).get("label_names", ["sharp", "used", "dulled"])
+        or cfg.get("train", {}).get("label_names", ["normal", "anomaly"])
     )
     return model, cfg, scaler, label_names
 
@@ -87,16 +88,17 @@ def _window_from_file(
     sensor_path: Path,
     window_samples: int,
     sensor_fs: float,
+    expected_channels: int = 12,
     center_t_s: Optional[float] = None,
 ) -> tuple[np.ndarray, float, float]:
-    forces = _read_sensor_array(sensor_path)
-    n = int(forces.shape[1])
+    sensor = _read_sensor_array(sensor_path, expected_channels=expected_channels)
+    n = int(sensor.shape[1])
     idx_c = n // 2 if center_t_s is None else max(0, min(n - 1, int(round(center_t_s * sensor_fs))))
     half_l = window_samples // 2
     half_r = window_samples - half_l
     raw_s, raw_e = idx_c - half_l, idx_c + half_r
     v_s, v_e = max(0, raw_s), min(n, raw_e)
-    sl = forces[:, v_s:v_e]
+    sl = sensor[:, v_s:v_e]
     pad_l, pad_r = v_s - raw_s, raw_e - v_e
     if pad_l > 0 or pad_r > 0:
         sl = np.pad(sl, ((0, 0), (pad_l, pad_r)), mode="edge")
@@ -111,7 +113,6 @@ def _load_index(args: argparse.Namespace, data_root: Path, dcfg: Dict[str, Any])
         window_samples=int(dcfg["window_samples"]),
         sensor_fs=float(dcfg["sensor_fs"]),
         lag_offset_s=float(dcfg.get("lag_offset_s", 0.0)),
-        visual_modality=str(dcfg.get("visual_modality", "tool")),
     )
 
 
@@ -130,10 +131,13 @@ def main() -> None:
     data_root = Path(args.data_root or dcfg["data_root"])
     window_samples = int(dcfg["window_samples"])
     sensor_fs = float(dcfg["sensor_fs"])
+    sensor_ch = int(mcfg.get("sensor_channels", 12))
     img_size = int(mcfg.get("image_size", dcfg.get("image_size", 512)))
     img_ch = int(mcfg.get("image_channels", 3))
     resize_mode = str(dcfg.get("resize_mode", "resize"))
     image_norm_mode = str(dcfg.get("image_norm_mode", "imagenet"))
+
+    episode_id = args.episode_id or args.sample_id
 
     result: Dict[str, Any] = {
         "mode": args.mode,
@@ -144,11 +148,11 @@ def main() -> None:
     }
 
     if args.mode == "range":
-        if not args.sample_id or args.t_start is None or args.t_end is None:
-            raise ValueError("--mode range requires --sample_id, --t_start, and --t_end.")
+        if not episode_id or args.t_start is None or args.t_end is None:
+            raise ValueError("--mode range requires --episode_id, --t_start, and --t_end.")
         index = _load_index(args, data_root, dcfg)
         qr = index.query_by_time_range(
-            args.sample_id,
+            episode_id,
             t_start=args.t_start,
             t_end=args.t_end,
             step_s=args.step_s,
@@ -182,11 +186,11 @@ def main() -> None:
             )
             for i, s in enumerate(qr.aligned_samples):
                 pred_id = int(np.argmax(probs[i]))
-                rec = s.record
                 predictions.append(
                     {
+                        "frame_index": int(s.frame_index),
                         "timestamp_s": round(s.query_timestamp_s, 6),
-                        "image_path": rec.image_path if (rec and s.image is not None) else None,
+                        "image_path": s.image_path if s.image is not None else None,
                         "sensor_window_t_range": [
                             round(s.sensor_window_start_s, 6),
                             round(s.sensor_window_end_s, 6),
@@ -199,19 +203,20 @@ def main() -> None:
                             label_names[c]: round(float(probs[i, c]), 6)
                             for c in range(len(label_names))
                         },
-                        "gt_label": rec.label_name if rec else None,
+                        "gt_label": s.label_name,
                     }
                 )
         result.update(
             {
-                "sample_id": args.sample_id,
+                "episode_id": episode_id,
+                "task_name": qr.record.task_name,
                 "t_start": qr.t_start,
                 "t_end": qr.t_end,
-                "step_s": qr.step_s,
+                "step_s": args.step_s,
                 "num_sensor_records": (
                     int(qr.sensor_records.shape[1]) if qr.sensor_records is not None else 0
                 ),
-                "num_windows": len(predictions),
+                "num_frames": len(predictions),
                 "predictions": predictions,
             }
         )
@@ -222,6 +227,7 @@ def main() -> None:
                 Path(args.sensor_file),
                 window_samples=window_samples,
                 sensor_fs=sensor_fs,
+                expected_channels=sensor_ch,
                 center_t_s=args.timestamp,
             )
             if (not args.drop_image) and args.image_path and Path(args.image_path).is_file():
@@ -257,13 +263,13 @@ def main() -> None:
                 },
             }
         else:
-            if not args.sample_id or args.timestamp is None:
+            if not episode_id or args.timestamp is None:
                 raise ValueError(
-                    "--mode single requires either (--sample_id and --timestamp) or --sensor_file."
+                    "--mode single requires either (--episode_id and --timestamp) or --sensor_file."
                 )
             index = _load_index(args, data_root, dcfg)
             sample = index.query_at_timestamp(
-                args.sample_id,
+                episode_id,
                 timestamp_s=args.timestamp,
                 load_image=True,
                 drop_image=args.drop_image,
@@ -282,11 +288,11 @@ def main() -> None:
                 model, sw[None, ...], img[None, ...], sample.modality_mask[None, ...], device=device
             )
             pred_id = int(np.argmax(probs[0]))
-            rec = sample.record
             result["prediction"] = {
-                "sample_id": args.sample_id,
+                "episode_id": episode_id,
+                "frame_index": int(sample.frame_index),
                 "query_timestamp_s": args.timestamp,
-                "image_path": rec.image_path if (rec and sample.image is not None) else None,
+                "image_path": sample.image_path if sample.image is not None else None,
                 "sensor_window_t_range": [
                     round(sample.sensor_window_start_s, 6),
                     round(sample.sensor_window_end_s, 6),
@@ -299,14 +305,14 @@ def main() -> None:
                 "probabilities": {
                     label_names[c]: round(float(probs[0, c]), 6) for c in range(len(label_names))
                 },
-                "gt_label": rec.label_name if rec else None,
+                "gt_label": sample.label_name,
             }
 
     if args.export_onnx:
         onnx_info = export_model_to_onnx(
             model=model,
             output_path=args.export_onnx,
-            sensor_shape=(1, int(mcfg.get("sensor_channels", 3)), window_samples),
+            sensor_shape=(1, sensor_ch, window_samples),
             image_shape=(1, img_ch, img_size, img_size),
             opset_version=int(ocfg.get("opset_version", 17)),
             tolerance=float(ocfg.get("tolerance", 1e-4)),

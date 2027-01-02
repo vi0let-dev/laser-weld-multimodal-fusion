@@ -18,15 +18,16 @@ class DRQGateNet(nn.Module):
 
     def __init__(
         self,
-        sensor_channels: int = 3,
+        sensor_channels: int = 12,
+        window_samples: int = 64,
         image_channels: int = 3,
-        aux_image_channels: int = 1,
+        aux_image_channels: int = 3,
         use_dual_spectrum: bool = False,
         visual_backbone: str = "custom_hr",
         pretrained_visual: bool = False,
         visual_grid_size: int = 8,
         embed_dim: int = 128,
-        num_classes: int = 3,
+        num_classes: int = 2,
         num_heads: int = 4,
         num_bottlenecks: int = 4,
         dropout: float = 0.15,
@@ -47,6 +48,7 @@ class DRQGateNet(nn.Module):
 
         self.sensor_encoder = DualScaleModernConvEncoder(
             in_channels=sensor_channels,
+            window_samples=window_samples,
             embed_dim=embed_dim,
             num_tokens=16,
             use_dual_scale=use_dual_scale,

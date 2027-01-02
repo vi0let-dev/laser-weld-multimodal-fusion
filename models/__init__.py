@@ -13,25 +13,30 @@ from models.dr_qgate_net import DRQGateNet
 def build_model(cfg: Dict[str, Any]) -> nn.Module:
     """Instantiate DR-QGateNet or unimodal baseline (sensor_only / image_only)."""
     mcfg = cfg["model"] if "model" in cfg else cfg
+    dcfg = cfg.get("data", {}) if "model" in cfg else {}
     name = str(mcfg.get("name", "dr_qgate_net")).strip().lower()
+    sensor_channels = int(mcfg.get("sensor_channels", 12))
+    window_samples = int(mcfg.get("window_samples", dcfg.get("window_samples", 64)))
+    aux_image_channels = int(mcfg.get("aux_image_channels", 3))
 
     common_kwargs = dict(
         embed_dim=int(mcfg.get("embed_dim", 128)),
-        num_classes=int(mcfg.get("num_classes", 3)),
+        num_classes=int(mcfg.get("num_classes", 2)),
         dropout=float(mcfg.get("dropout", 0.15)),
         drop_path=float(mcfg.get("drop_path", 0.10)),
     )
 
     if name == "sensor_only":
         return SensorOnlyNet(
-            sensor_channels=int(mcfg.get("sensor_channels", 3)),
+            sensor_channels=sensor_channels,
+            window_samples=window_samples,
             use_dual_scale=bool(mcfg.get("use_dual_scale", True)),
             **common_kwargs,
         )
     if name == "image_only":
         return ImageOnlyNet(
             image_channels=int(mcfg.get("image_channels", 3)),
-            aux_image_channels=int(mcfg.get("aux_image_channels", 1)),
+            aux_image_channels=aux_image_channels,
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
             visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
             pretrained_visual=bool(mcfg.get("pretrained_visual", False)),
@@ -40,9 +45,10 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
         )
     if name == "dr_qgate_net":
         return DRQGateNet(
-            sensor_channels=int(mcfg.get("sensor_channels", 3)),
+            sensor_channels=sensor_channels,
+            window_samples=window_samples,
             image_channels=int(mcfg.get("image_channels", 3)),
-            aux_image_channels=int(mcfg.get("aux_image_channels", 1)),
+            aux_image_channels=aux_image_channels,
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
             visual_backbone=str(mcfg.get("visual_backbone", "custom_hr")),
             pretrained_visual=bool(mcfg.get("pretrained_visual", False)),

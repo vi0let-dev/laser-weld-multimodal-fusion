@@ -1,4 +1,4 @@
-"""Training CLI entry point for Nonastreda high-resolution multimodal fusion.
+"""Training CLI entry point for BotFails-Industrial binary multimodal fusion.
 
 Supports ``--fast_dev_run`` (smoke testing), ``--resume`` checkpoint continuation,
 ``--synthetic`` isomorphic mini-dataset generation, and visual backbone / resolution
@@ -19,10 +19,10 @@ import yaml
 from torch.utils.data import DataLoader
 
 from data.dataset import (
-    MultimodalToolWearDataset,
+    MultimodalAnomalyDataset,
     SensorStandardizer,
     generate_synthetic_multimodal_dataset,
-    split_tools_grouped,
+    split_episodes_grouped,
 )
 from data.temporal_index import TemporalCrossModalIndex
 from engine.trainer import Trainer, resolve_device, seed_everything
@@ -104,6 +104,8 @@ def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str,
         cfg["data"]["drop_image_prob"] = args.drop_image_prob
     if args.sensor_noise_std is not None:
         cfg["data"]["sensor_noise_std"] = args.sensor_noise_std
+    if "window_samples" not in cfg["model"]:
+        cfg["model"]["window_samples"] = int(cfg["data"].get("window_samples", 64))
     return cfg
 
 
@@ -150,6 +152,12 @@ def _tee_output_to_file(log_path: Path) -> Iterator[None]:
             sys.stderr = orig_err
 
 
+def _split_frame_stats(ds: MultimodalAnomalyDataset) -> Dict[str, Any]:
+    n = len(ds.entries)
+    pos = sum(1 for e in ds.entries if e.label_id == 1)
+    return {"frames": n, "normal": n - pos, "anomaly": pos, "anomaly_ratio": round(pos / max(n, 1), 4)}
+
+
 def main() -> None:
     args = parse_args()
     with open(args.config, "r", encoding="utf-8") as fh:
@@ -175,24 +183,30 @@ def main() -> None:
 
         dcfg = cfg["data"]
         data_root = Path(dcfg["data_root"])
-        if args.synthetic and not (data_root / "metadata.csv").is_file():
-            print(f"[train] Generating synthetic Nonastreda-format dataset at: {data_root}")
+        if args.synthetic and not (data_root / "extracted").is_dir():
+            print(f"[train] Generating synthetic BotFails-format dataset at: {data_root}")
             generate_synthetic_multimodal_dataset(
-                data_root, num_tools=5, samples_per_tool=6, image_size=64, seed=seed
+                data_root,
+                num_episodes=12,
+                frames_per_episode=180,
+                frame_stride=int(dcfg.get("frame_stride", 6)),
+                image_size=64,
+                sensor_channels=int(cfg["model"].get("sensor_channels", 12)),
+                sensor_fs=float(dcfg.get("sensor_fs", 30.0)),
+                seed=seed,
             )
 
         index_cache = Path(dcfg["index_cache_path"])
-        max_cached_samples = dcfg.get("max_cached_samples", None)
+        max_cached_episodes = dcfg.get("max_cached_episodes", None)
         cache_images = bool(dcfg.get("cache_images", False))
         image_size = dcfg.get("image_size", cfg["model"].get("image_size", 512))
         image_channels = int(cfg["model"].get("image_channels", 3))
         resize_mode = str(dcfg.get("resize_mode", "resize"))
         image_norm_mode = str(dcfg.get("image_norm_mode", "imagenet"))
-        windows_per_sample = int(dcfg.get("windows_per_sample", 4))
 
         if args.index_cache is not None and index_cache.is_file():
             index = TemporalCrossModalIndex.load_json(
-                index_cache, dataset_root=data_root, max_cached_samples=max_cached_samples
+                index_cache, dataset_root=data_root, max_cached_episodes=max_cached_episodes
             )
         else:
             index = TemporalCrossModalIndex.from_dataset_root(
@@ -200,35 +214,29 @@ def main() -> None:
                 window_samples=int(dcfg["window_samples"]),
                 sensor_fs=float(dcfg["sensor_fs"]),
                 lag_offset_s=float(dcfg["lag_offset_s"]),
-                visual_modality=str(dcfg.get("visual_modality", "tool")),
-                max_cached_samples=max_cached_samples,
+                max_cached_episodes=max_cached_episodes,
             )
 
-        splits = split_tools_grouped(
+        splits = split_episodes_grouped(
             index,
-            split_ratios=tuple(dcfg.get("split_ratios", (0.60, 0.20, 0.20))),
+            split_ratios=tuple(dcfg.get("split_ratios", (0.70, 0.15, 0.15))),
             seed=seed,
         )
-        tool_splits = {
-            k: sorted({index.samples[s].tool_id for s in v if s in index.samples})
-            for k, v in splits.items()
-        }
-        print(f"[data] Index summary: {index.summary()}")
-        print(f"[data] Tool-grouped splits (zero leakage): {tool_splits}")
-        print(
-            f"[data] Sample counts: train={len(splits['train'])} "
-            f"(x{windows_per_sample} windows/epoch) | val={len(splits['val'])} | "
-            f"test={len(splits['test'])}"
-        )
+        task_episode_splits: Dict[str, Dict[str, int]] = {}
+        for split_name, eids in splits.items():
+            counts: Dict[str, int] = {}
+            for eid in eids:
+                t = index.episodes[eid].task_name
+                counts[t] = counts.get(t, 0) + 1
+            task_episode_splits[split_name] = dict(sorted(counts.items()))
 
         standardizer = SensorStandardizer.fit(index, splits["train"])
         scale_range = tuple(dcfg.get("sensor_aug_scale_range", (0.95, 1.05)))
-        train_ds = MultimodalToolWearDataset(
+        train_ds = MultimodalAnomalyDataset(
             index=index,
-            sample_ids=splits["train"],
+            episode_ids=splits["train"],
             standardizer=standardizer,
             is_train=True,
-            windows_per_sample=windows_per_sample,
             sensor_aug_noise_std=float(dcfg.get("sensor_aug_noise_std", 0.02)),
             sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
             image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.02)),
@@ -240,9 +248,9 @@ def main() -> None:
             image_norm_mode=image_norm_mode,
             seed=seed,
         )
-        val_ds = MultimodalToolWearDataset(
+        val_ds = MultimodalAnomalyDataset(
             index=index,
-            sample_ids=splits["val"],
+            episode_ids=splits["val"],
             standardizer=standardizer,
             is_train=False,
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
@@ -254,9 +262,9 @@ def main() -> None:
             image_norm_mode=image_norm_mode,
             seed=seed + 1,
         )
-        test_ds = MultimodalToolWearDataset(
+        test_ds = MultimodalAnomalyDataset(
             index=index,
-            sample_ids=splits["test"],
+            episode_ids=splits["test"],
             standardizer=standardizer,
             is_train=False,
             drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
@@ -267,6 +275,13 @@ def main() -> None:
             resize_mode=resize_mode,
             image_norm_mode=image_norm_mode,
             seed=seed + 2,
+        )
+
+        print(f"[data] Index summary: {index.summary()}")
+        print(f"[data] Episode splits per task (zero leakage): {task_episode_splits}")
+        print(
+            f"[data] Frame stats: train={_split_frame_stats(train_ds)} | "
+            f"val={_split_frame_stats(val_ds)} | test={_split_frame_stats(test_ds)}"
         )
 
         batch_size = int(cfg["train"]["batch_size"])
@@ -303,14 +318,26 @@ def main() -> None:
         params = count_parameters(model)
         print(
             f"[model] name={cfg['model']['name']} | backbone={cfg['model'].get('visual_backbone')} | "
-            f"image_size={image_size} | device={device} | "
-            f"params_total={params['total']:,} | trainable={params['trainable']:,}"
+            f"image_size={image_size} | window={cfg['model'].get('window_samples')} | "
+            f"device={device} | params_total={params['total']:,} | trainable={params['trainable']:,}"
         )
 
         with (output_dir / "resolved_config.yaml").open("w", encoding="utf-8") as fh:
             yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
         with (output_dir / "splits.json").open("w", encoding="utf-8") as fh:
-            json.dump({"tool_splits": tool_splits, "sample_splits": splits}, fh, indent=2)
+            json.dump(
+                {
+                    "task_episode_splits": task_episode_splits,
+                    "episode_splits": splits,
+                    "frame_stats": {
+                        "train": _split_frame_stats(train_ds),
+                        "val": _split_frame_stats(val_ds),
+                        "test": _split_frame_stats(test_ds),
+                    },
+                },
+                fh,
+                indent=2,
+            )
 
         trainer = Trainer(
             model=model,
