@@ -1,8 +1,7 @@
 """Training CLI entry point for Laser Beam Butt Welding multimodal fusion.
 
 Supports ``--fast_dev_run`` (CPU smoke testing), ``--resume`` checkpoint
-continuation, ``--synthetic`` isomorphic mini-dataset generation, and ablation
-override flags.
+continuation, and ``--synthetic`` isomorphic mini-dataset generation.
 """
 
 from __future__ import annotations
@@ -30,7 +29,9 @@ from models import build_model, count_parameters
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train DR-QGateNet or baselines.")
+    parser = argparse.ArgumentParser(
+        description="Train DR-QGateNet or unimodal baselines (sensor_only / image_only)."
+    )
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--data_root", type=str, default=None)
     parser.add_argument("--index_cache", type=str, default=None)
@@ -39,7 +40,7 @@ def parse_args() -> argparse.Namespace:
         "--model",
         type=str,
         default=None,
-        choices=["sensor_only", "image_only", "concat_fusion", "dr_qgate_net"],
+        choices=["sensor_only", "image_only", "dr_qgate_net"],
     )
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
@@ -60,13 +61,6 @@ def parse_args() -> argparse.Namespace:
     # Stress-test overrides (applied on val/test sets)
     parser.add_argument("--drop_image_prob", type=float, default=None)
     parser.add_argument("--sensor_noise_std", type=float, default=None)
-    # Ablation switches
-    parser.add_argument("--no_dual_scale", action="store_true")
-    parser.add_argument("--no_orthogonal", action="store_true")
-    parser.add_argument("--no_bottleneck_ca", action="store_true")
-    parser.add_argument("--no_uq_gate", action="store_true")
-    parser.add_argument("--no_ema_debias", action="store_true")
-    parser.add_argument("--no_aux_loss", action="store_true")
     return parser.parse_args()
 
 
@@ -95,19 +89,6 @@ def _apply_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[str,
         cfg["data"]["drop_image_prob"] = args.drop_image_prob
     if args.sensor_noise_std is not None:
         cfg["data"]["sensor_noise_std"] = args.sensor_noise_std
-
-    if args.no_dual_scale:
-        cfg["model"]["use_dual_scale"] = False
-    if args.no_orthogonal:
-        cfg["model"]["use_orthogonal"] = False
-    if args.no_bottleneck_ca:
-        cfg["model"]["use_bottleneck_ca"] = False
-    if args.no_uq_gate:
-        cfg["model"]["use_uq_gate"] = False
-    if args.no_ema_debias:
-        cfg["model"]["use_ema_debias"] = False
-    if args.no_aux_loss:
-        cfg["model"]["use_aux_loss"] = False
     return cfg
 
 

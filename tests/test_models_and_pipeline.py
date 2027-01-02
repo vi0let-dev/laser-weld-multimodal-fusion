@@ -38,7 +38,7 @@ def _base_cfg(name: str = "dr_qgate_net", **model_overrides) -> dict:
 
 @pytest.mark.parametrize(
     "model_name",
-    ["sensor_only", "image_only", "concat_fusion", "dr_qgate_net"],
+    ["sensor_only", "image_only", "dr_qgate_net"],
 )
 def test_all_models_forward_and_backward(model_name: str) -> None:
     model = build_model(_base_cfg(model_name))

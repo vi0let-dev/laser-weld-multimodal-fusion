@@ -6,12 +6,12 @@ from typing import Any, Dict
 
 import torch.nn as nn
 
-from models.baselines import ConcatFusionNet, ImageOnlyNet, SensorOnlyNet
+from models.baselines import ImageOnlyNet, SensorOnlyNet
 from models.dr_qgate_net import DRQGateNet
 
 
 def build_model(cfg: Dict[str, Any]) -> nn.Module:
-    """Instantiate baseline or DR-QGateNet model from configuration dict."""
+    """Instantiate DR-QGateNet or unimodal baseline (sensor_only / image_only)."""
     mcfg = cfg["model"] if "model" in cfg else cfg
     name = str(mcfg.get("name", "dr_qgate_net")).strip().lower()
 
@@ -35,15 +35,6 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
             use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
             **common_kwargs,
         )
-    if name == "concat_fusion":
-        return ConcatFusionNet(
-            sensor_channels=int(mcfg.get("sensor_channels", 3)),
-            image_channels=int(mcfg.get("image_channels", 1)),
-            aux_image_channels=int(mcfg.get("aux_image_channels", 3)),
-            use_dual_spectrum=bool(mcfg.get("use_dual_spectrum", False)),
-            use_dual_scale=bool(mcfg.get("use_dual_scale", True)),
-            **common_kwargs,
-        )
     if name == "dr_qgate_net":
         return DRQGateNet(
             sensor_channels=int(mcfg.get("sensor_channels", 3)),
@@ -65,7 +56,7 @@ def build_model(cfg: Dict[str, Any]) -> nn.Module:
         )
     raise ValueError(
         f"Unsupported model name '{name}'. Expected one of: "
-        "sensor_only, image_only, concat_fusion, dr_qgate_net."
+        "sensor_only, image_only, dr_qgate_net."
     )
 
 

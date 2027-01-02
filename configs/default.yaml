@@ -31,7 +31,7 @@ data:
   sensor_noise_std: 0.0
 
 model:
-  name: dr_qgate_net  # sensor_only | image_only | concat_fusion | dr_qgate_net
+  name: dr_qgate_net  # sensor_only | image_only | dr_qgate_net
   num_classes: 2
   sensor_channels: 3
   image_channels: 1
@@ -44,7 +44,7 @@ model:
   ffn_expansion: 2
   dropout: 0.15
   drop_path: 0.10
-  # Progressive ablation switches for DR-QGateNet
+  # DR-QGateNet architecture switches
   use_dual_scale: true
   use_orthogonal: true
   use_bottleneck_ca: true
@@ -65,7 +65,7 @@ train:
   min_lr: 1.0e-5
   grad_clip_norm: 1.0
   label_smoothing: 0.05
-  amp: true  # enabled automatically only on CUDA
+  amp: false  # FP32 avoids fp16 NaN overflow on this 0.97M model while staying fast on CUDA
   modality_dropout_prob: 0.20
   aux_loss_weight: 0.30
   unc_loss_weight: 0.15

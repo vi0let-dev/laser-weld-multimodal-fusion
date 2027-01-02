@@ -121,7 +121,7 @@ class Trainer:
         self.log_interval = int(tcfg.get("log_interval", 10))
         self.modality_dropout_prob = (
             float(tcfg.get("modality_dropout_prob", 0.2))
-            if self.model_name in ("dr_qgate_net", "concat_fusion")
+            if self.model_name == "dr_qgate_net"
             else 0.0
         )
 
