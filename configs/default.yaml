@@ -19,6 +19,8 @@ data:
   include_beginning: false
   split_ratios: [0.70, 0.15, 0.15]
   num_workers: 0
+  max_cached_welds: null  # null = cache all welds in RAM (~24 MB total)
+  cache_images: true      # cache normalized 32x32 LWIR frames in RAM (~64 MB total)
   # Physically faithful augmentations (NO color jitter on LWIR thermal frames)
   sensor_aug_noise_std: 0.02
   sensor_aug_scale_range: [0.95, 1.05]

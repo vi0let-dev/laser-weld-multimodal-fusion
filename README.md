@@ -59,6 +59,8 @@ python3 infer.py --config configs/default.yaml --data_root outputs/smoke_data/Da
 
 ## 云端 GPU 正式训练（Colab / Kaggle）
 
+> **运行时长说明**：默认已开启传感器与 LWIR 热图全量内存缓存（总计 < 90 MB RAM），且两份笔记本第 6 格默认设置 `RUN_ABLATIONS = False`，一键 **Run All** 会快速完成主模型 `DR-QGateNet` 训练 + 推理 + ONNX 导出（T4 上约 **2–4 分钟**）；如需补跑全部 6 组基线与消融对照（共约 **10–15 分钟**），将第 6 格改为 `RUN_ABLATIONS = True` 即可。
+
 ### Google Colab（GPU T4）
 
 点击下方按钮直接跳转至 Google Colab 打开 [`scripts/colab_train.ipynb`](scripts/colab_train.ipynb)，将运行时切换为 **GPU（T4）** 后即可一键完成挂载 Drive、拉取代码与数据集、正式训练与断点续训：

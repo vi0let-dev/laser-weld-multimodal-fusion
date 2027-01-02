@@ -124,6 +124,7 @@ class LaserWeldMultimodalDataset(Dataset):
         image_aug_max_shift: int = 0,
         drop_image_prob: float = 0.0,
         sensor_noise_std: float = 0.0,
+        cache_images: bool = True,
         seed: int = 42,
     ) -> None:
         self.index = index
@@ -137,6 +138,8 @@ class LaserWeldMultimodalDataset(Dataset):
         self.image_aug_max_shift = int(image_aug_max_shift)
         self.drop_image_prob = float(drop_image_prob)
         self.sensor_noise_std = float(sensor_noise_std)
+        self.cache_images = bool(cache_images)
+        self._image_cache: Dict[str, np.ndarray] = {}
         self.rng = np.random.default_rng(seed)
 
     def __len__(self) -> int:
@@ -152,7 +155,14 @@ class LaserWeldMultimodalDataset(Dataset):
         else:
             win = win.copy()
 
-        img = load_thermal_frame(self.index.resolve_path(fr.image_path), normalize=True)
+        if self.cache_images:
+            cached = self._image_cache.get(fr.image_path)
+            if cached is None:
+                cached = load_thermal_frame(self.index.resolve_path(fr.image_path), normalize=True)
+                self._image_cache[fr.image_path] = cached
+            img = cached.copy()
+        else:
+            img = load_thermal_frame(self.index.resolve_path(fr.image_path), normalize=True)
         mask = np.array([1.0, 1.0], dtype=np.float32)
 
         if self.is_train:

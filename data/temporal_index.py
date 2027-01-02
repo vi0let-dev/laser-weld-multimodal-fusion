@@ -197,7 +197,7 @@ class TemporalCrossModalIndex:
         sensor_fs: float = 1000.0,
         lag_offset_s: float = 0.0,
         include_beginning: bool = False,
-        max_cached_welds: int = 16,
+        max_cached_welds: Optional[int] = None,
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.welds = dict(sorted(welds.items()))
@@ -205,7 +205,9 @@ class TemporalCrossModalIndex:
         self.sensor_fs = float(sensor_fs)
         self.lag_offset_s = float(lag_offset_s)
         self.include_beginning = bool(include_beginning)
-        self.max_cached_welds = int(max_cached_welds)
+        self.max_cached_welds: Optional[int] = (
+            None if max_cached_welds is None else int(max_cached_welds)
+        )
 
         self._sensor_cache: OrderedDict[str, Tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._frame_timestamps: Dict[str, List[float]] = {
@@ -220,7 +222,7 @@ class TemporalCrossModalIndex:
         sensor_fs: float = 1000.0,
         lag_offset_s: float = 0.0,
         include_beginning: bool = False,
-        max_cached_welds: int = 16,
+        max_cached_welds: Optional[int] = None,
     ) -> "TemporalCrossModalIndex":
         """Scan extracted ``Dataset/`` directory and build the alignment index."""
         root = Path(dataset_root)
@@ -395,7 +397,7 @@ class TemporalCrossModalIndex:
         csv_abs = self.dataset_root / self.welds[weld_id].sensor_csv_path
         t_arr, probes = _read_sensor_csv(csv_abs)
         self._sensor_cache[weld_id] = (t_arr, probes)
-        if len(self._sensor_cache) > self.max_cached_welds:
+        if self.max_cached_welds is not None and len(self._sensor_cache) > self.max_cached_welds:
             self._sensor_cache.popitem(last=False)
         return t_arr, probes
 
@@ -641,7 +643,7 @@ class TemporalCrossModalIndex:
         cls,
         path: str | Path,
         dataset_root: str | Path,
-        max_cached_welds: int = 16,
+        max_cached_welds: Optional[int] = None,
     ) -> "TemporalCrossModalIndex":
         """Restore index from JSON cache with a specified ``dataset_root``."""
         with Path(path).open("r", encoding="utf-8") as fh:

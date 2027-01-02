@@ -127,8 +127,12 @@ def main() -> None:
         )
 
     index_cache = Path(dcfg["index_cache_path"])
+    max_cached_welds = dcfg.get("max_cached_welds", None)
+    cache_images = bool(dcfg.get("cache_images", True))
     if args.index_cache is not None and index_cache.exists():
-        index = TemporalCrossModalIndex.load_json(index_cache, dataset_root=data_root)
+        index = TemporalCrossModalIndex.load_json(
+            index_cache, dataset_root=data_root, max_cached_welds=max_cached_welds
+        )
     else:
         index = TemporalCrossModalIndex.from_dataset_root(
             dataset_root=data_root,
@@ -136,6 +140,7 @@ def main() -> None:
             sensor_fs=float(dcfg["sensor_fs"]),
             lag_offset_s=float(dcfg["lag_offset_s"]),
             include_beginning=bool(dcfg.get("include_beginning", False)),
+            max_cached_welds=max_cached_welds,
         )
 
     splits = split_welds_stratified(
@@ -157,6 +162,7 @@ def main() -> None:
         sensor_aug_scale_range=(float(scale_range[0]), float(scale_range[1])),
         image_aug_noise_std=float(dcfg.get("image_aug_noise_std", 0.03)),
         image_aug_max_shift=int(dcfg.get("image_aug_max_shift", 2)),
+        cache_images=cache_images,
         seed=seed,
     )
     val_ds = LaserWeldMultimodalDataset(
@@ -166,6 +172,7 @@ def main() -> None:
         is_train=False,
         drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
         sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+        cache_images=cache_images,
         seed=seed + 1,
     )
     test_ds = LaserWeldMultimodalDataset(
@@ -175,19 +182,34 @@ def main() -> None:
         is_train=False,
         drop_image_prob=float(dcfg.get("drop_image_prob", 0.0)),
         sensor_noise_std=float(dcfg.get("sensor_noise_std", 0.0)),
+        cache_images=cache_images,
         seed=seed + 2,
     )
 
     batch_size = int(cfg["train"]["batch_size"])
     num_workers = int(dcfg.get("num_workers", 0))
+    pin_memory = device.type == "cuda"
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, drop_last=False
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        drop_last=False,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
     )
 
     model = build_model(cfg)
